@@ -98,7 +98,9 @@ struct alignas(64) Control {
     float chunk_rest_strength;             // set before the host starts: a chunk's parts under a load lying still, times their strength when hit
     uint32_t chunk_crush_at_contact;       // set before the host starts: what crushing takes comes off where the parts broke; 0: off the whole chunk
     uint32_t chunk_wake_ahead;             // set before the host starts: a chunk wakes only the rubble ahead of it and on it; 0: all round it
-    uint32_t reserved2[9];
+    uint32_t late_steps;                   // OpenRFG (VOM), set before the host starts: 1 a step that starts late covers the real time since
+                                           // the last (up to Host::kMaxStretch steps'), 0 every step the same time (a host before it: 1)
+    uint32_t reserved2[8];
 
     // Command ring counters: byte positions that only grow (and wrap at 2^32); the ring offset is position & (size-1).
     alignas(64) std::atomic<uint32_t> ring_head;  // written by the game: end of the last complete record

@@ -168,6 +168,7 @@ Config load_config(const std::wstring& ini_path) {
     c.exp_physx_chunk_rest_strength = get_int(ini_path, L"Experiment", L"PhysXChunkRestStrength", 6);
     c.exp_physx_chunk_crush_at_contact = get_int(ini_path, L"Experiment", L"PhysXChunkCrushAtContact", 1) != 0;
     c.exp_physx_chunk_wake_ahead = get_int(ini_path, L"Experiment", L"PhysXChunkWakeAhead", 1) != 0;
+    c.exp_physx_late_steps = get_int(ini_path, L"Experiment", L"PhysXLateSteps", 1) != 0;
     c.fly_camera = get_int(ini_path, L"FlyCamera", L"Enabled", 0) != 0;
     c.fly_camera_key = get_int(ini_path, L"FlyCamera", L"Key", VK_F10);
     if (c.fly_camera_key < 1 || c.fly_camera_key > 0xFE) c.fly_camera_key = VK_F10;

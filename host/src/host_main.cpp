@@ -341,6 +341,10 @@ struct Host {
     float dt = 1.0f / 60.0f;       // this step's time (base_dt, longer when the steps fall behind: the main loop)
     float base_dt = 1.0f / 60.0f;  // OpenRFG64: 1 / StepHz
     uint32_t stat_stretched = 0;   // steps since the last report that covered more than base_dt
+    // OpenRFG (VOM): whether a late step covers more time (Control::late_steps, [Experiment] PhysXLateSteps): its longer
+    // dt (up to kMaxStretch steps') changed how the piles settle and the debris flies; off, every step is base_dt (slow
+    // motion while the steps take longer than their period)
+    bool late_steps = true;
 
     PxFoundation* foundation = nullptr;
     PxPhysics* physics = nullptr;
@@ -574,9 +578,10 @@ struct Host {
         }
         scene = physics->createScene(sd);
         if (!scene) return fail("createScene failed");
-        logf("PhysX %d.%d.%d scene ready: %s dynamics, %u CPU threads, TGS solver, %.0f Hz steps, at most %u body slots, bodies "
-             "change every %u steps", PX_PHYSICS_VERSION_MAJOR, PX_PHYSICS_VERSION_MINOR, PX_PHYSICS_VERSION_BUGFIX,
-             gpu ? "GPU" : "CPU", cpu_threads, 1.0 / dt, max_bodies, change_every);
+        logf("PhysX %d.%d.%d scene ready: %s dynamics, %u CPU threads, TGS solver, %.0f Hz steps (%s), at most %u body slots, "
+             "bodies change every %u steps", PX_PHYSICS_VERSION_MAJOR, PX_PHYSICS_VERSION_MINOR, PX_PHYSICS_VERSION_BUGFIX,
+             gpu ? "GPU" : "CPU", cpu_threads, 1.0 / dt, late_steps ? "a late one covers more time" : "each the same time",
+             max_bodies, change_every);
         return true;
     }
 
@@ -3246,6 +3251,7 @@ int run_host(const std::wstring& map_name, const std::wstring& log_path, const s
     host.rest_strength = std::max(ctl->chunk_rest_strength, 1.0f);
     host.crush_at_contact = ctl->chunk_crush_at_contact != 0;
     host.chunk_wake_ahead = ctl->chunk_wake_ahead != 0;
+    host.late_steps = ctl->late_steps != 0;
     host.pose_block_used.assign((host.max_bodies >> Host::kPoseBlockShift) + 1, 0);
     host.sh.back = 0;
     if (!csv_path.empty() && (host.steps_csv = _wfsopen(csv_path.c_str(), L"w", _SH_DENYNO)) != nullptr)
@@ -3328,7 +3334,7 @@ int run_host(const std::wstring& map_name, const std::wstring& log_path, const s
             // step at 45 Hz was half speed). A step only slightly late keeps the fixed time: TGS likes a steady dt.
             const double since = last_step >= 0.0 ? t - last_step : period_ms;
             last_step = t;
-            const double stretch = since > period_ms * 1.25 ? std::min(since / period_ms, double(Host::kMaxStretch)) : 1.0;
+            const double stretch = host.late_steps && since > period_ms * 1.25 ? std::min(since / period_ms, double(Host::kMaxStretch)) : 1.0;
             host.dt = float(double(host.base_dt) * stretch);
             host.stat_stretched += stretch > 1.0;
             host.step();
