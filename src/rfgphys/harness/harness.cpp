@@ -21,6 +21,7 @@
 #include "core/gameloop.h"
 #include "core/log.h"
 #include "core/session.h"
+#include "game/layout.h"
 #include "game/rfg.h"
 #include "harness/checkpoint.h"
 #include "harness/rec_file.h"
@@ -36,16 +37,16 @@
 namespace harness {
 namespace {
 
-constexpr int GS_MAINMENU = 0, GS_GAMEPLAY = 1, GS_LOAD = 2, GS_WRECKING_CREW_MAIN_MENU = 19, GS_MAINMENU_IDLE = 48,
-              GS_SAVE_LOAD_SCREEN = 50;
+constexpr int GS_MAINMENU = 0, GS_GAMEPLAY = 1, GS_LOAD = 2, GS_INGAME_OPTIONS = 15, GS_WRECKING_CREW_MAIN_MENU = 19,
+              GS_MAINMENU_IDLE = 48, GS_SAVE_LOAD_SCREEN = 50;
 // A recording ends when the game reaches one of these states (left gameplay or started another load).
 constexpr int kEndStates[] = {0 /* MAINMENU */,  2 /* LOAD */,      3 /* BOOT */,       4 /* MULTI_INIT */,
                               19 /* WC_MAIN_MENU */, 48 /* MAINMENU_IDLE */, 55 /* VERIFY_SAVEGAME */,
                               56 /* SHUTDOWN */, 59 /* WC_INIT */,   60 /* WC_SHUTDOWN */};
 
-// Game layouts (rfg.pdb).
+// Game layouts (rfg.pdb). OpenRFG64's x64 build has the same (plain data, checked against its PDB).
 constexpr uint32_t kWcOptionsSize = 0x2C;             // wrecking_crew_options
-constexpr uint32_t kWcOptionsMode = 0x0, kWcOptionsMap = 0x8;
+constexpr uint32_t kWcOptionsMode = 0x0, kWcOptionsMap = 0x8, kWcOptionsOldMap = 0xC;
 constexpr uint32_t kWcPlayerInfoSize = 0xC14;         // wc_player_info
 constexpr uint32_t kWcPlayerCharacterIndex = 0x58;
 constexpr int kWcMenuLoaded = 1;                      // wc_shell_info::state MMS_WC_LOADED
@@ -253,7 +254,7 @@ void capture_clock(rec::FrameClock& c) {
     memcpy(c.frametimes, rfg::addr(r::Frametimes), sizeof(c.frametimes));
     c.ticker = rfg::global<int32_t>(r::Timestamp_ticker);
     c.realtime_ticker = rfg::global<int32_t>(r::Timestamp_realtime_ticker);
-    c.amount_rounded = rfg::global<float>(r::amount_rounded);
+    c.amount_rounded = r::amount_rounded ? rfg::global<float>(r::amount_rounded) : 0.0f;  // OpenRFG64: a local static
 }
 
 void restore_clock(const rec::FrameClock& c) {
@@ -267,7 +268,7 @@ void restore_clock(const rec::FrameClock& c) {
     memcpy(rfg::addr(r::Frametimes), c.frametimes, sizeof(c.frametimes));
     rfg::global<int32_t>(r::Timestamp_ticker) = c.ticker;
     rfg::global<int32_t>(r::Timestamp_realtime_ticker) = c.realtime_ticker;
-    rfg::global<float>(r::amount_rounded) = c.amount_rounded;
+    if (r::amount_rounded) rfg::global<float>(r::amount_rounded) = c.amount_rounded;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -284,7 +285,9 @@ void seed_rngs(bool session_start) {
 // through), Lua's math.randomseed with whatever a script passes (possibly os.time()). During a session the Lua
 // seeds are replaced by seeds derived from the recording's seed.
 void __cdecl d_srand(unsigned seed) {
-    if (g_phase != Phase::kIdle && _ReturnAddress() == rfg::addr(rfg::rva::math_randomseed + kRandomseedReturn)) {
+    // OpenRFG64: math_randomseed is not in the names (a static function of Lua's), and the offset is rfg.exe's.
+    if (g_phase != Phase::kIdle && !rfg::is_openrfg64() && rfg::rva::math_randomseed &&
+        _ReturnAddress() == rfg::addr(rfg::rva::math_randomseed + kRandomseedReturn)) {
         const unsigned replaced = g_header.seed ^ (0x9E3779B9u * ++g_srand_calls);
         LOG("harness: math.randomseed(%u) replaced by %u", seed, replaced);
         seed = replaced;
@@ -300,8 +303,8 @@ int __cdecl d_rand() {
     if (g_phase != Phase::kIdle) {
         if (!gameloop::on_sim_thread()) {
             const uint32_t n = g_rand_other.fetch_add(1, std::memory_order_relaxed);
-            if (n < 4)  // as the GOG build's RVA, comparable between builds
-                g_rand_other_callers[n] = rfg::gog_rva(uint32_t(reinterpret_cast<uintptr_t>(_ReturnAddress()) - rfg::base()));
+            if (n < 4)  // as the GOG build's RVA, comparable between builds (rfg::site_rva)
+                g_rand_other_callers[n] = rfg::site_rva(uint32_t(reinterpret_cast<uintptr_t>(_ReturnAddress()) - rfg::base()));
         } else {
             int value;
             if (rng_guard::crt_rand(reinterpret_cast<uintptr_t>(_ReturnAddress()), value)) return value;
@@ -401,8 +404,16 @@ bool __fastcall d_input_event(void* app RFG_EDX_PARAM, uint8_t* ev) {
     return o_input_event(app RFG_EDX_PASS, ev);
 }
 
+// controls_poll's call of input_poll, by its return address: rfg.exe's fixed offset, or OpenRFG64's found in the code.
+const void* input_poll_return() {
+    static const void* const ret = rfg::is_openrfg64()
+                                       ? rfg::call_return(rfg::rva::controls_poll, rfg::size::controls_poll, rfg::rva::input_poll)
+                                       : rfg::addr(rfg::rva::controls_poll + kInputPollReturn);
+    return ret;
+}
+
 void __cdecl d_input_poll() {
-    const bool from_controls = _ReturnAddress() == rfg::addr(rfg::rva::controls_poll + kInputPollReturn);
+    const bool from_controls = _ReturnAddress() == input_poll_return();
     if (!from_controls || g_phase == Phase::kIdle) {
         o_input_poll();
         return;
@@ -534,6 +545,24 @@ std::string wc_map_name(int map) {
     if (map < 0 || map >= rfg::global<int32_t>(rfg::rva::Wrecking_crew_num_maps)) return "?";
     const char* name = rfg::fn<const char*(__cdecl*)(int)>(rfg::rva::wrecking_crew_get_map_file_name)(map);
     return name ? name : "?";
+}
+
+// The map's index in this build by its file name (another build may list the maps in another order or lack some);
+// -1 when it has no such map.
+int wc_map_index(const char* file) {
+    const int n = rfg::global<int32_t>(rfg::rva::Wrecking_crew_num_maps);
+    for (int i = 0; i < n; ++i) {
+        const char* name = rfg::fn<const char*(__cdecl*)(int)>(rfg::rva::wrecking_crew_get_map_file_name)(i);
+        if (name && _stricmp(name, file) == 0) return i;
+    }
+    return -1;
+}
+
+std::string wc_map_list() {
+    std::string s;
+    const int n = rfg::global<int32_t>(rfg::rva::Wrecking_crew_num_maps);
+    for (int i = 0; i < n; ++i) s += (s.empty() ? "" : ", ") + std::to_string(i) + " " + wc_map_name(i);
+    return s.empty() ? "none" : s;
 }
 
 std::string wc_mode_name(int mode) {
@@ -951,6 +980,7 @@ bool load_recording() {
 // way a play session goes on to another game after the first one ends (the level ends, the world and every thread
 // stay). Each pass but the last keeps its outputs under the _pass<k> names; replay.json is the last pass's.
 uint32_t g_pass = 1;
+int64_t g_pass_ended_qpc = 0;  // a pass that ended with the game still leaving its level (drive_start)
 
 bool next_pass(int state) {
     if (int(g_pass) >= g_cfg.harness_replay_passes) return false;
@@ -986,9 +1016,15 @@ bool next_pass(int state) {
     g_ready_since = 0;
     g_last_state = -1000;
     automation::reset_new_game();
-    if (state != GS_MAINMENU && state != GS_MAINMENU_IDLE) {
-        LOG("harness: not at the main menu after the pass: leaving the game for it");
+    // Only a level still running is left here. A recording that ended with its own quit is on its way to the main
+    // menu already (the pause menu, then GS_WC_SHUTDOWN): leaving again stops every sound and asks for the shutdown
+    // a second time while the first runs, and in OpenRFG64 VOM the main menu then sometimes never loaded.
+    if (state == GS_GAMEPLAY) {
+        LOG("harness: the level still runs after the pass: leaving it for the main menu");
         rfg::fn<void(__cdecl*)()>(rfg::rva::ingame_options_exit_to_main_menu)();
+    } else if (state != GS_MAINMENU && state != GS_MAINMENU_IDLE) {
+        LOG("harness: the game is on its way to the main menu (game state %d)", state);
+        g_pass_ended_qpc = session::qpc();
     }
     return true;
 }
@@ -1081,6 +1117,15 @@ void __cdecl d_video_play(const char* name, uint32_t flags, const char* subtitle
 // Main menu -> Wrecking Crew (restore the recorded setup) or Load Game (select the recorded slot). Also used by
 // record mode's AutoStart=wc self-test, which keeps the Wrecking Crew menu's current setup.
 void drive_start(int state) {
+    // After a pass whose quit was replayed: a game still in the level 10 s later (the quit did not happen) is taken to
+    // the main menu.
+    if (state == GS_MAINMENU || state == GS_MAINMENU_IDLE) g_pass_ended_qpc = 0;
+    if (g_pass_ended_qpc && (state == GS_GAMEPLAY || state == GS_INGAME_OPTIONS) &&
+        session::ticks_to_ms(session::qpc() - g_pass_ended_qpc) > 10000) {
+        g_pass_ended_qpc = 0;
+        LOG("harness: still in the level 10 s after the pass: leaving it for the main menu");
+        rfg::fn<void(__cdecl*)()>(rfg::rva::ingame_options_exit_to_main_menu)();
+    }
     if (state != g_last_state) {
         g_last_state = state;
         g_state_since = session::qpc();
@@ -1129,10 +1174,31 @@ void drive_start(int state) {
             // Replays restore the recorded setup; AutoStartFrom gives a scripted recording another recording's setup.
             const rec::Header* setup = g_mode == Mode::kReplay ? &g_header : g_has_setup_from ? &g_setup_from : nullptr;
             if (setup) {
+                // old_map_index stays the menu's own: the map image it holds, which it releases on leaving.
+                int32_t old_map = 0;
+                memcpy(&old_map, options + kWcOptionsOldMap, 4);
                 memcpy(options, setup->wc_options, kWcOptionsSize);
+                memcpy(options + kWcOptionsOldMap, &old_map, 4);
                 auto* players = static_cast<uint8_t*>(rfg::addr(rfg::rva::Wc_player_infos));
                 for (int i = 0; i < 4 && !(setup == &g_setup_from && g_setup_options_only); ++i)
                     memcpy(players + i * kWcPlayerInfoSize + kWcPlayerCharacterIndex, &setup->wc_character_index[i], 4);
+                // The recorded map by its file name: this build's index for it may differ.
+                if (setup->wc_map_file[0] && !(setup == &g_setup_from && g_setup_options_only)) {
+                    int32_t map = 0;
+                    memcpy(&map, options + kWcOptionsMap, 4);
+                    const int32_t found = wc_map_index(setup->wc_map_file);
+                    if (found < 0) {
+                        LOG("harness: this build has no Wrecking Crew map %s; its maps: %s", setup->wc_map_file,
+                            wc_map_list().c_str());
+                        if (g_mode == Mode::kReplay) finish_replay("the recorded Wrecking Crew map is not in this build", false);
+                        session::exit_now("harness: the recorded Wrecking Crew map is not in this build");
+                        return;
+                    }
+                    if (found != map) {
+                        LOG("harness: map %s is %d in this build (%d where it was recorded)", setup->wc_map_file, found, map);
+                        memcpy(options + kWcOptionsMap, &found, 4);
+                    }
+                }
             }
             LOG("harness: starting the Wrecking Crew match: %s", describe_wc(options).c_str());
             g_replay_starting = true;
@@ -1307,8 +1373,11 @@ void request_screenshot(uint32_t frame) {
     }
     if (series || g_shot_frames.count(frame) ||
         (g_cfg.harness_screenshot_every > 0 && frame % g_cfg.harness_screenshot_every == 0)) {
-        wchar_t name[32];
-        swprintf_s(name, L"\\shot_%06u.png", frame);
+        wchar_t name[48];
+        if (g_cfg.harness_replay_passes > 1)  // each pass's own (Harness.ReplayPasses)
+            swprintf_s(name, L"\\shot_%06u_pass%u.png", frame, g_pass);
+        else
+            swprintf_s(name, L"\\shot_%06u.png", frame);
         screenshot::request(session::run_dir() + name);
     }
     if (g_dump_frames.count(frame)) {
@@ -1482,6 +1551,13 @@ void flush(bool at_exit) {
 
 bool install(const Config& cfg) {
     if (cfg.harness_mode == 0) return true;
+    // OpenRFG64: the harness's layouts are optional ones (game/layout.inc); without all of them it stays off.
+    if (rfg::is_openrfg64() && (!layout::world_all_objects || !layout::world_all_object_count || !layout::item_owner_handle ||
+                                !layout::human_hflags || !layout::input_controller_infos || !layout::input_controller_info_next)) {
+        LOG("harness: this build lacks some of the harness's layouts: off");
+        return false;
+    }
+    if (rfg::is_openrfg64()) LOG("harness: input_poll's call in controls_poll returns to %p", input_poll_return());
     g_cfg = cfg;
     g_mode = cfg.harness_mode == 1 ? Mode::kRecord : Mode::kReplay;
     if (g_mode == Mode::kRecord && !cfg.harness_input_script.empty()) g_has_script = load_script(cfg.harness_input_script);
@@ -1555,9 +1631,14 @@ bool install(const Config& cfg) {
     ok &= hooks::create(r::wrecking_crew_match_begin, &d_match_begin, &o_match_begin, "wrecking_crew_match_begin");
     ok &= hooks::create(r::verify_gamesave_start, &d_verify_save, &o_verify_save, "verify_gamesave_start");
     ok &= hooks::create(r::video_cutscene_play, &d_video_play, &o_video_play, "video_cutscene_play");
-    o_srand = reinterpret_cast<void(__cdecl*)(unsigned)>(
-        hooks::patch_import("MSVCR100.dll", "srand", reinterpret_cast<void*>(&d_srand)));
-    o_rand = reinterpret_cast<int(__cdecl*)()>(hooks::patch_import("MSVCR100.dll", "rand", reinterpret_cast<void*>(&d_rand)));
+    // rfg.exe's C runtime is MSVCR100.dll; a 64-bit OpenRFG64's is the Universal CRT.
+    for (const char* crt : {rfg::is_openrfg64() ? "api-ms-win-crt-utility-l1-1-0.dll" : "MSVCR100.dll", "ucrtbase.dll"}) {
+        if (!o_srand)
+            o_srand = reinterpret_cast<void(__cdecl*)(unsigned)>(
+                hooks::patch_import(crt, "srand", reinterpret_cast<void*>(&d_srand)));
+        if (!o_rand)
+            o_rand = reinterpret_cast<int(__cdecl*)()>(hooks::patch_import(crt, "rand", reinterpret_cast<void*>(&d_rand)));
+    }
     ok &= o_srand && o_rand;
     gameloop::add_begin(&frame_begin);
     gameloop::add_end(&frame_end);

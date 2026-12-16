@@ -3,6 +3,10 @@
 
 #include "game/rfg_symbols.generated.h"
 
+namespace openrfg64 {
+struct Name;
+}
+
 // Access to rfg.exe code and data by RVA. The exe is ASLR-enabled, so everything is relative to its load address.
 // The plugin knows two builds (kBuilds: GOG and Steam, compiled from the same source); every address in rfg::rva is
 // the running build's once select_build() has run, at start-up before anything else uses them. So code takes
@@ -26,6 +30,14 @@ void select_build(int index);
 // A code RVA of the running build as the GOG build's, whose PDB names it (diagnostics); 0 if the GOG build has no
 // such code.
 uint32_t gog_rva(uint32_t rva);
+// A call site's RVA as the record/replay harness keys it: the GOG build's, so every rfg.exe build replays alike;
+// OpenRFG64's own (its code has no GOG address), so its recordings replay alike in the same build.
+uint32_t site_rva(uint32_t rva);
+// OpenRFG64: the entry of the names table that resolved a function to `rva` (its name and parameters in OpenRFG.pdb);
+// null when none did (or the build is not OpenRFG64).
+const ::openrfg64::Name* symbol_of(uint32_t rva);
+// An int the game's program exports for rfgphys (OpenRFG64 builds: openrfg_object_index_size, ...); 0 without it.
+int game_export_int(const char* name);
 
 inline void* addr(uint32_t rva) { return reinterpret_cast<void*>(base() + rva); }
 
@@ -43,6 +55,10 @@ const void* code_target(const void* p);
 // lists). In OpenRFG64 such a field may hold an index into its far table (a target more than 2 GB away), which only the
 // program can resolve (it exports openrfg_et_ptr_target); elsewhere it is field + offset.
 const uint8_t* rel_ptr(const uint8_t* field);
+// The i-th entry of one of the world's object index lists (world::all_objects indices: subtype_objects[].elt and the
+// like). rfg.exe's indices are 16-bit; a game build that widens them (OpenRFG64 VOM: 32-bit) says so through an export
+// of the program, openrfg_object_index_size.
+uint32_t object_index(const void* list, int i);
 
 template <typename T>
 inline T& global(uint32_t rva) {
