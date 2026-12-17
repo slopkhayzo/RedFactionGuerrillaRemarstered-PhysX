@@ -336,6 +336,7 @@ bool install(const Config& cfg, bool launch_now) {
     g_ctl->chunk_crush_at_contact = cfg.exp_physx_chunk_crush_at_contact ? 1u : 0u;
     g_ctl->chunk_wake_ahead = cfg.exp_physx_chunk_wake_ahead ? 1u : 0u;
     g_ctl->late_steps = cfg.exp_physx_late_steps ? 1u : 0u;
+    g_ctl->rescue_depth_m = uint32_t(std::clamp(cfg.exp_physx_rescue_depth_m, 0, 100000));
     g_ctl->snapshot_latest.store(1, std::memory_order_relaxed);
     g_ring = g_base + kControlBytes;
 
