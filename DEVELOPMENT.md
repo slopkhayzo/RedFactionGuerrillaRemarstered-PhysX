@@ -242,6 +242,14 @@ as a DLL); `PhysXInProcess=0` keeps the host process, and without the DLL the ho
 tracer, which runs in the game's process there, the host process's steps took 280 ms on average against 10 ms on the game's
 thread, and the debris moved at a fifth of its speed; without the path tracer both keep up. The 32-bit game has only the host
 process, and the path tracer's core runs in a process of its own there too: 89 to 100% with 11,000 pieces.
+`PhysXRescueDepthM` (200; VOM's code keeps 0, gamerscruffy's): a piece under the ground goes back only once its middle is that
+many metres under it (the height field's height there), onto what is at its place from above: a box of its bounds swept down
+onto the static world from 150 m over the ground; put back again within the fall time plus 5 s, it is frozen there. At 0 the
+host's terrain guard (gamerscruffy's) puts a piece back onto the ground as soon as its middle crosses it, and `rescue_fallen`
+those falling fast under it; where something had pushed the piece under (a static over it, a chunk lying in another), it went
+back right under that and down again at the solver's 1.5 m/s, every 0.4 s for minutes: three in four of the guard's catches
+in VOM's sessions were the same piece again within a second. The host's log says which at the start ("pieces under the
+ground: ..."), and tells the first 20 rescues ("lost piece put back").
 `Test.ChunkFall=1` brings down the tallest building within 90 m with vehicle bombs on its
 ground floor once the host has the static world, holds the view 70 m from it, takes a screenshot every 0.5 s for 12 s
 and logs the chunk statistics and, each step, the destruction events on loose chunks (not with `Telemetry.Enabled`,
