@@ -232,6 +232,11 @@ turns any of them off. `PhysXChunkCrushAtContact` (1) takes what crushing costs 
 tip and be turned aside (0: off its speed and spin alike); `PhysXChunkRestStrength` (6) is how many times its load a part takes
 when what presses on it is hardly moving; `PhysXChunkWakeAhead` (1) has a moving chunk wake only the rubble ahead of it and on it
 (research/docs/08 §18). `PhysXRate` (60) is the host's steps a second: at 45 heavy moments slow down much less.
+`PhysXLateSteps` (1, gamerscruffy's, from OpenRFG64 VOM): a step that starts more than a quarter of its period late covers the
+real time since the last one, up to two steps' worth, and the schedule starts again from it, so heavy moments keep their speed
+instead of playing in slow motion (back-to-back steps alone cannot catch up when each takes longer than its period); 0 keeps
+every step the same length (VOM's own rfgphys.ini: piles settle and chunks break a little differently with the longer steps).
+The host's log says which, and its 5 s reports count the longer steps.
 `Test.ChunkFall=1` brings down the tallest building within 90 m with vehicle bombs on its
 ground floor once the host has the static world, holds the view 70 m from it, takes a screenshot every 0.5 s for 12 s
 and logs the chunk statistics and, each step, the destruction events on loose chunks (not with `Telemetry.Enabled`,
