@@ -206,6 +206,7 @@ struct Config {
     int exp_physx_chunk_rest_strength = 6;  // times its strength when hit, a part under a load lying still
     bool exp_physx_chunk_crush_at_contact = true;  // what crushing takes comes off where the parts broke, so it can tip the chunk
     bool exp_physx_chunk_wake_ahead = true;        // a chunk wakes only the rubble ahead of it and on it, not all round it
+    bool exp_physx_late_steps = true;              // OpenRFG (VOM): a late step covers the real time since the last (up to 2 steps')
 
     // Fly camera for screenshots (dev/fly_camera.h; development, off in the release settings).
     bool fly_camera = false;
