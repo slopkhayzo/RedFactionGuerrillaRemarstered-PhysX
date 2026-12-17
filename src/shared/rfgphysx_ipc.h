@@ -100,7 +100,10 @@ struct alignas(64) Control {
     uint32_t chunk_wake_ahead;             // set before the host starts: a chunk wakes only the rubble ahead of it and on it; 0: all round it
     uint32_t late_steps;                   // OpenRFG (VOM), set before the host starts: 1 a step that starts late covers the real time since
                                            // the last (up to Host::kMaxStretch steps'), 0 every step the same time (a host before it: 1)
-    uint32_t reserved2[8];
+    uint32_t rescue_depth_m;               // OpenRFG (VOM), set before the host starts: 0 pieces under the ground go back onto it near
+                                           // it (the terrain guard, rescue_fallen); N a piece goes back only once N m under it (a
+                                           // host before it: 0)
+    uint32_t reserved2[7];
 
     // Command ring counters: byte positions that only grow (and wrap at 2^32); the ring offset is position & (size-1).
     alignas(64) std::atomic<uint32_t> ring_head;  // written by the game: end of the last complete record

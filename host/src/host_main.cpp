@@ -345,6 +345,9 @@ struct Host {
     // dt (up to kMaxStretch steps') changed how the piles settle and the debris flies; off, every step is base_dt (slow
     // motion while the steps take longer than their period)
     bool late_steps = true;
+    // OpenRFG (VOM): Control::rescue_depth_m ([Experiment] PhysXRescueDepthM): 0 the terrain guard and rescue_fallen put
+    // pieces back near the ground; above 0 neither does, and rescue_lost puts back only a piece that deep under it.
+    float rescue_depth = 0.0f;
 
     PxFoundation* foundation = nullptr;
     PxPhysics* physics = nullptr;
@@ -582,6 +585,12 @@ struct Host {
              "bodies change every %u steps", PX_PHYSICS_VERSION_MAJOR, PX_PHYSICS_VERSION_MINOR, PX_PHYSICS_VERSION_BUGFIX,
              gpu ? "GPU" : "CPU", cpu_threads, 1.0 / dt, late_steps ? "a late one covers more time" : "each the same time",
              max_bodies, change_every);
+        if (rescue_depth > 0.0f)
+            logf("pieces under the ground: put back only once %.0f m under it, onto what is there from above (no terrain "
+                 "guard)", double(rescue_depth));
+        else
+            logf("pieces under the ground: the terrain guard puts them back at once, and those falling fast under it go "
+                 "back ten times a second");
         return true;
     }
 
@@ -2615,6 +2624,71 @@ struct Host {
             rescued_step[s] = step_index;
         }
     }
+    // OpenRFG (VOM), PhysXRescueDepthM above 0: in place of the terrain guard and rescue_fallen, a piece goes back only
+    // once it is lost, its middle that deep under the ground straight above or below it. Near the ground both put
+    // pieces back where something had pushed them under: a chunk pressed down by a static over it, or two chunks in each
+    // other, went down at the solver's kMaxDepenetration, went back onto the ground under the same thing and down again,
+    // every 0.4 s for minutes (the user saw chunks fall and rise for ever; three in four of a session's catches were the
+    // same piece again within a second). Under the ground a piece is out of sight. Lost, it goes onto whatever is at its
+    // place: a box of its bounds swept down onto the static world from high over the ground, so onto what pressed it
+    // down rather than under it again. The pieces are not in the scene's queries: one it lands in moves apart from it.
+    static constexpr float kRescueFromM = 150.0f;  // the box starts this far over the ground there
+    uint32_t rescue_logged = 0;                    // the first rescues are told one by one
+    // A piece put back again within this is frozen there: the fall back down to rescue_depth, and kRescueAgainS more.
+    float rescue_again_s() const {
+        return rescue_depth > 0.0f ? kRescueAgainS + std::sqrt(2.0f * rescue_depth / 9.81f) : kRescueAgainS;
+    }
+    void rescue_lost() {
+        if (step_index % 6 || terrains.empty()) return;
+        HOST_ZONE("host.rescue");
+        for (Terrain& t : terrains)
+            if (!t.checked) check_terrain(t);
+        const PxQueryFilterData statics_only(PxQueryFlag::eSTATIC);
+        const uint32_t again_steps = uint32_t(rescue_again_s() / std::max(dt, 1e-3f));
+        for (uint32_t s : awake_slots) {
+            if (user_kinematic[s] || frozen[s] || !bodies[s].actor) continue;
+            PxRigidDynamic* a = bodies[s].actor;
+            const PxTransform t = a->getGlobalPose();
+            const PxVec3 mid = t.transform(body_mid[s]);
+            float ground = 0.0f;
+            bool near_edge = false;
+            if (!ground_height(mid, ground, near_edge, &terrain_hint[s]) || mid.y > ground - rescue_depth) continue;
+            const PxBounds3 wb = a->getWorldBounds(1.0f);
+            const PxVec3 half = wb.getExtents().maximum(PxVec3(0.01f));
+            const PxVec3 c = wb.getCenter();
+            const float from_y = ground + kRescueFromM + half.y;
+            float floor_y = ground;  // where its bottom goes when the sweep finds nothing or starts in something
+            bool swept = false;
+            PxSweepBuffer hit;
+            if (scene->sweep(PxBoxGeometry(half), PxTransform(PxVec3(c.x, from_y, c.z)), PxVec3(0.0f, -1.0f, 0.0f),
+                             kRescueFromM + 1.0f, hit, PxHitFlag::eDEFAULT, statics_only) &&
+                hit.hasBlock && !hit.block.hadInitialOverlap()) {
+                floor_y = from_y - hit.block.distance - half.y;
+                swept = true;
+            }
+            const bool again = rescued_step[s] != kNeverRescued;
+            if (rescue_logged < 20) {
+                ++rescue_logged;
+                const PxVec3 d = wb.getDimensions();
+                logf("lost piece put back: slot %u %s, %.0f kg, size %.2f x %.2f x %.2f m, middle %.0f m under the ground, "
+                     "falling at %.1f m/s, at (%.1f, %.1f); onto %s, %.2f m over the ground%s",
+                     s, chunk[s] ? "chunk" : "piece", double(a->getMass()), double(d.x), double(d.y), double(d.z),
+                     double(ground - mid.y), double(-a->getLinearVelocity().y), double(mid.x), double(mid.z),
+                     swept ? "what is there from above" : "the ground (nothing found from above)", double(floor_y - ground),
+                     again ? ", put back before" : "");
+            }
+            a->setGlobalPose(PxTransform(t.p + PxVec3(0.0f, floor_y + 0.02f - wb.minimum.y, 0.0f), t.q));
+            a->setLinearVelocity(PxVec3(0.0f));
+            a->setAngularVelocity(PxVec3(0.0f));
+            ++stat_rescued;
+            if (again && step_index - rescued_step[s] <= again_steps && !freeze_pending[s]) {
+                freeze_pending[s] = 1;  // frozen with the next changes, where it was put back
+                freeze_list.push_back(s);
+                ++stat_rescued_frozen;
+            }
+            rescued_step[s] = step_index;
+        }
+    }
 
     // Frozen pieces within `radius` of `c` move again (with light_only, heavy pieces stay: nothing of the player's
     // touches them).
@@ -2982,8 +3056,12 @@ struct Host {
         }
         run_cascade();
         run_pushers();
-        rescue_fallen();
-        guard_terrain();
+        if (rescue_depth > 0.0f) {
+            rescue_lost();
+        } else {
+            rescue_fallen();
+            guard_terrain();
+        }
         while (!gentle.empty() && step_index >= gentle.front().second) {  // the usual speed again
             const auto [g, ends] = gentle.front();
             gentle.pop_front();
@@ -3171,7 +3249,7 @@ struct Host {
                  "their inertia replaced %u, made frozen (at rest in Havok) %u; pieces put back on the ground %u (%u "
                  "of them frozen there, put back again within %.0f s)",
                  stat_hull_thickened, stat_hull_boxes, stat_no_shape, stat_inertia_fixed, stat_born_frozen, stat_rescued,
-                 stat_rescued_frozen, double(kRescueAgainS));
+                 stat_rescued_frozen, double(rescue_again_s()));
         if (stat_terrain_caught || stat_terrain_floor)
             logf("  terrain guard: %u pieces caught under the ground and put back (%u moving more than half their size "
                  "in a step, %u within %.0f m of a height field's edge, %u caught again within %.0f s); %u left on a floor "
@@ -3252,6 +3330,7 @@ int run_host(const std::wstring& map_name, const std::wstring& log_path, const s
     host.crush_at_contact = ctl->chunk_crush_at_contact != 0;
     host.chunk_wake_ahead = ctl->chunk_wake_ahead != 0;
     host.late_steps = ctl->late_steps != 0;
+    host.rescue_depth = float(std::min(ctl->rescue_depth_m, 100000u));
     host.pose_block_used.assign((host.max_bodies >> Host::kPoseBlockShift) + 1, 0);
     host.sh.back = 0;
     if (!csv_path.empty() && (host.steps_csv = _wfsopen(csv_path.c_str(), L"w", _SH_DENYNO)) != nullptr)
