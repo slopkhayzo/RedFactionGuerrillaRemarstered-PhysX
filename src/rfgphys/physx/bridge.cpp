@@ -342,19 +342,12 @@ bool install(const Config& cfg, bool launch_now) {
     g_map_name = name;
     g_log_path = session::run_dir() + L"\\physx_host.log";
     g_csv_path = cfg.telemetry ? session::run_dir() + L"\\physx_steps.csv" : std::wstring();  // ~10 MB an hour
+    // A 64-bit game runs the core on a thread of its own unless PhysXInProcess is 0. Beside the path tracer (rfgrt, in
+    // the game's process) the host process's steps took 280 ms on average, against 10 ms on the game's thread: the
+    // debris moved at a fifth of its speed (OpenRFG64, 2026-12-17). Without the path tracer either kind keeps up.
     g_want_in_process = cfg.exp_physx_in_process != 0 && sizeof(void*) == 8;
-    if (cfg.exp_physx_in_process && !g_want_in_process)
+    if (cfg.exp_physx_in_process > 0 && !g_want_in_process)
         LOG("experiment PhysX: PhysXInProcess needs a 64-bit game (PhysX is 64-bit only): the host process instead");
-    if (!g_want_in_process) {
-        // The job ends the host when the game's last handle to it closes, that is when the game process ends however
-        // it ends. Job objects nest, so this works when the game itself runs in one (launchers, the test queue).
-        g_job = CreateJobObjectW(nullptr, nullptr);
-        if (g_job) {
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(g_job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
-        }
-    }
     if (launch_now) launch();  // a failure leaves it Failed: the game may start one again later
     g_on = true;
     session::add_frame_callback(&on_frame);
@@ -402,16 +395,27 @@ void reset_control() {
     g_period_ms = 0;
 }
 
+// The job ends the host when the game's last handle to it closes, that is when the game process ends however it
+// ends. Job objects nest, so this works when the game itself runs in one (launchers, the test queue).
+void make_job() {
+    if (g_job) return;
+    g_job = CreateJobObjectW(nullptr, nullptr);
+    if (!g_job) return;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    SetInformationJobObject(g_job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+}
+
 // A host on the shared memory: the core's thread in the game's process, or the host process.
 bool launch() {
     reset_control();
     DWORD host_id = 0;
-    if (g_want_in_process) {
-        if (!start_in_process(g_map_name, g_log_path, g_csv_path, host_id)) {
-            g_state = State::Failed;
-            return false;
-        }
-    } else {
+    if (g_want_in_process && !start_in_process(g_map_name, g_log_path, g_csv_path, host_id)) {
+        LOG("experiment PhysX: the host process instead, from now on");
+        g_want_in_process = false;
+    }
+    if (!g_want_in_process) {
+        make_job();
         const std::wstring exe = session::plugin_dir() + L"\\rfgphysx\\rfgphysx_host.exe";
         std::wstring cmd = quote(exe) + L" --map " + g_map_name + L" --log " + quote(g_log_path);
         if (!g_csv_path.empty()) cmd += L" --steps-csv " + quote(g_csv_path);

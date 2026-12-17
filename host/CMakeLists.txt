@@ -59,8 +59,8 @@ if(RFGPHYS_PHYSX_PROFILE)
     target_compile_definitions(rfgphysx_host PRIVATE RFGPHYS_HOST_ZONES=1)
 endif()
 add_dependencies(rfgphysx_host physx_gpu_dll)
-# The PhysX core for 64-bit games (PhysXInProcess=1 in rfgphys.ini): the same host built as a DLL, whose loop runs on
-# a thread of the game; rfgphys loads it from rfgphysx\rfgphysx_core.dll, next to PhysXGpu_64.dll.
+# The PhysX core for 64-bit games (unless PhysXInProcess=0 in rfgphys.ini): the same host built as a DLL, whose loop
+# runs on a thread of the game; rfgphys loads it from rfgphysx\rfgphysx_core.dll, next to PhysXGpu_64.dll.
 add_library(rfgphysx_core SHARED src/host_main.cpp)
 set_target_properties(rfgphysx_core PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
 target_include_directories(rfgphysx_core PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src/shared")

@@ -237,6 +237,11 @@ real time since the last one, up to two steps' worth, and the schedule starts ag
 instead of playing in slow motion (back-to-back steps alone cannot catch up when each takes longer than its period); 0 keeps
 every step the same length (VOM's own rfgphys.ini: piles settle and chunks break a little differently with the longer steps).
 The host's log says which, and its 5 s reports count the longer steps.
+In a 64-bit game (OpenRFG64) the host's loop runs on a thread of the game, from `rfgphysx\rfgphysx_core.dll` (the host built
+as a DLL); `PhysXInProcess=0` keeps the host process, and without the DLL the host process starts instead. Beside the path
+tracer, which runs in the game's process there, the host process's steps took 280 ms on average against 10 ms on the game's
+thread, and the debris moved at a fifth of its speed; without the path tracer both keep up. The 32-bit game has only the host
+process, and the path tracer's core runs in a process of its own there too: 89 to 100% with 11,000 pieces.
 `Test.ChunkFall=1` brings down the tallest building within 90 m with vehicle bombs on its
 ground floor once the host has the static world, holds the view 70 m from it, takes a screenshot every 0.5 s for 12 s
 and logs the chunk statistics and, each step, the destruction events on loose chunks (not with `Telemetry.Enabled`,
