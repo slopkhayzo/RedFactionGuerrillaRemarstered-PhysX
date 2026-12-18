@@ -242,14 +242,21 @@ as a DLL); `PhysXInProcess=0` keeps the host process, and without the DLL the ho
 tracer, which runs in the game's process there, the host process's steps took 280 ms on average against 10 ms on the game's
 thread, and the debris moved at a fifth of its speed; without the path tracer both keep up. The 32-bit game has only the host
 process, and the path tracer's core runs in a process of its own there too: 89 to 100% with 11,000 pieces.
-`PhysXRescueDepthM` (200; VOM's code keeps 0, gamerscruffy's): a piece under the ground goes back only once its middle is that
-many metres under it (the height field's height there), onto what is at its place from above: a box of its bounds swept down
-onto the static world from 150 m over the ground; put back again within the fall time plus 5 s, it is frozen there. At 0 the
-host's terrain guard (gamerscruffy's) puts a piece back onto the ground as soon as its middle crosses it, and `rescue_fallen`
-those falling fast under it; where something had pushed the piece under (a static over it, a chunk lying in another), it went
-back right under that and down again at the solver's 1.5 m/s, every 0.4 s for minutes: three in four of the guard's catches
-in VOM's sessions were the same piece again within a second. The host's log says which at the start ("pieces under the
-ground: ..."), and tells the first 20 rescues ("lost piece put back").
+`PhysXRescueDepthM` (200; VOM's code keeps 0, gamerscruffy's): what goes under the ground. A PhysX height field holds nothing
+whose middle is under its surface (Havok's ground is solid and pushes it back up), and pieces under a pile were pressed into
+it: by awake pieces (a 450 kg piece on a 1 kg one) 40% of the time, by frozen ones (kinematic) 33%, in four replays with the
+host logging what each one overlapped ("piece going under the ground", the first 60, and "pieces going under the ground:
+... pressed down most by" in the stats). Above 0, the host's terrain guard (gamerscruffy's, every step) holds a piece that
+crossed the ground slowly where it is, its middle just under the surface, with its motion into the ground and its spin gone;
+pressed in again within a second it is frozen there and the pile rests on it ("held where they were pressed in" in the
+stats). One that went through fast (more than half its size in a step) goes back on top. One that still ends up that many
+metres under the ground (under it from the start, or through it some other way) goes back onto what is at its place from
+above: a box of its bounds swept down onto the static world from 150 m over the ground; put back again within the fall time
+plus 5 s, it is frozen there ("lost piece put back", the first 20). At 0 the guard puts every piece back on top as soon as
+its middle crosses the ground, and `rescue_fallen` those falling fast under it: where something had pressed the piece in, it
+went back right under that and down again at the solver's 1.5 m/s, every 0.4 s for minutes (three in four of the guard's
+catches in VOM's sessions were the same piece again within a second). The host's log says which at the start ("pieces
+under the ground: ...").
 `Test.ChunkFall=1` brings down the tallest building within 90 m with vehicle bombs on its
 ground floor once the host has the static world, holds the view 70 m from it, takes a screenshot every 0.5 s for 12 s
 and logs the chunk statistics and, each step, the destruction events on loose chunks (not with `Telemetry.Enabled`,
