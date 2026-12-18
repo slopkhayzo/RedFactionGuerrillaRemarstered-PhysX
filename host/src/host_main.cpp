@@ -2568,17 +2568,157 @@ struct Host {
                      double((mid - t.p).magnitude()), double(mid.x), double(mid.y), double(mid.z),
                      again ? ", caught before" : "");
             }
+            const uint32_t again_steps = uint32_t(kTerrainAgainS / std::max(dt, 1e-3f));
+            // What pressed it under, for a first catch (the same piece again is the same story).
+            if (terrain_caught_step[s] == kNeverCaught || step_index - terrain_caught_step[s] > again_steps)
+                tell_sinking(s, a, mid, ground);
             a->setGlobalPose(PxTransform(t.p + PxVec3(0.0f, ground + 0.02f - wb.minimum.y, 0.0f), t.q));
             if (v.y < 0.0f) v.y = 0.0f;
             a->setLinearVelocity(v);
             ++stat_terrain_caught;
             if (travel > 0.5f * wb.getDimensions().minElement()) ++stat_terrain_fast;
             if (near_edge) ++stat_terrain_edge;
-            const uint32_t again_steps = uint32_t(kTerrainAgainS / std::max(dt, 1e-3f));
             if (terrain_caught_step[s] != kNeverCaught && step_index - terrain_caught_step[s] <= again_steps) ++stat_terrain_again;
             terrain_caught_step[s] = step_index;
         }
     }
+    // OpenRFG (VOM): what is at a piece that has just gone under the ground (its middle more than kTerrainCrossMargin
+    // under it, over it the last time it was looked at): what it overlaps, how deep, and which way that pushes it out.
+    // Every terrain guard catch in the user's sessions and in replays was a slow sink (2026-12-18: mostly under 2 m/s,
+    // none moving half its size in a step), so something presses pieces into the ground: frozen pieces and pushers are
+    // kinematic, as heavy as the ground, and a heavy piece on a light chunk may be more than the solver holds. Every
+    // one goes into the stats by what pushes it down the most; the first kSinkDetailLogs are told one by one.
+    static constexpr uint32_t kSinkDetailLogs = 60;
+    enum SinkBy { kSinkStatic, kSinkFrozen, kSinkAwake, kSinkChunk, kSinkPusher, kSinkNothing, kSinkKinds };
+    uint32_t sink_detail_logged = 0;
+    uint32_t stat_sink = 0, stat_sink_fast = 0, stat_sink_by[kSinkKinds] = {};
+    void tell_sinking(uint32_t s, PxRigidDynamic* a, const PxVec3& mid, float ground) {
+        HOST_ZONE("host.sinking");
+        const PxTransform t = a->getGlobalPose();
+        const PxBounds3 wb = a->getWorldBounds(1.0f);
+        const PxVec3 v = a->getLinearVelocity();
+        const bool fast = v.magnitude() * dt > 0.5f * wb.getDimensions().minElement();
+        std::vector<PxShape*> own(a->getNbShapes());
+        if (own.empty()) return;
+        a->getShapes(own.data(), PxU32(own.size()));
+        std::vector<PxTransform> own_pose(own.size());
+        std::vector<PxBounds3> own_bounds(own.size());
+        for (size_t i = 0; i < own.size(); ++i) {
+            own_pose[i] = t * own[i]->getLocalPose();
+            own_bounds[i] = PxShapeExt::getWorldBounds(*own[i], *a, 1.0f);
+        }
+        // By kind: the one pushing it down the most (its depth times the downward part of the way out), or, none
+        // pushing down, the deepest.
+        struct Near {
+            uint32_t count = 0, slot = 0xFFFFFFFFu;
+            float down = 0.0f, depth = 0.0f, out_y = 0.0f, mass = 0.0f;
+            bool above = false;
+        };
+        Near found[kSinkKinds];
+        auto note = [&](int kind, float depth, const PxVec3& out, uint32_t slot, float mass, bool above) {
+            Near& n = found[kind];
+            ++n.count;
+            const float down = depth * std::max(0.0f, -out.y);
+            if (down > n.down || (n.down <= 0.0f && down <= 0.0f && depth > n.depth)) {
+                n.down = down;
+                n.depth = depth;
+                n.out_y = out.y;
+                n.slot = slot;
+                n.mass = mass;
+                n.above = above;
+            }
+        };
+        // The static world through the scene's queries, the ground (height fields) apart.
+        float into_ground = 0.0f;
+        PxOverlapHit hits[64];
+        for (size_t i = 0; i < own.size(); ++i) {
+            PxShape* mine = own[i];
+            const PxTransform& mp = own_pose[i];
+            PxOverlapBuffer buf(hits, 64);
+            scene->overlap(mine->getGeometry(), mp, buf, PxQueryFilterData(PxQueryFlag::eSTATIC | PxQueryFlag::eNO_BLOCK));
+            for (PxU32 h = 0; h < buf.getNbTouches(); ++h) {
+                const PxOverlapHit& o = buf.getTouch(h);
+                PxVec3 out;
+                PxF32 depth = 0.0f;
+                if (!PxGeometryQuery::computePenetration(out, depth, mine->getGeometry(), mp, o.shape->getGeometry(),
+                                                         PxShapeExt::getGlobalPose(*o.shape, *o.actor)))
+                    continue;
+                if (o.shape->getGeometry().getType() == PxGeometryType::eHEIGHTFIELD)
+                    into_ground = std::max(into_ground, float(depth));
+                else
+                    note(kSinkStatic, depth, out, 0xFFFFFFFFu, 0.0f,
+                         PxShapeExt::getWorldBounds(*o.shape, *o.actor, 1.0f).getCenter().y > mid.y);
+            }
+        }
+        // The bodies (not in the scene's queries): every live one near enough, by the reach of its shapes.
+        PxShape* other[256];
+        for (uint32_t f = 0; f < slots_used; ++f) {
+            PxRigidDynamic* o = bodies[f].actor;
+            if (f == s || !o || !o->getScene()) continue;
+            const PxTransform op = o->getGlobalPose();
+            if ((op.p - t.p).magnitude() > body_radius[s] + body_radius[f] + 0.05f) continue;
+            const PxBounds3 ob = o->getWorldBounds(1.0f);
+            if (!ob.intersects(wb)) continue;
+            float deepest = 0.0f;
+            PxVec3 deepest_out(0.0f);
+            const PxU32 n_o = o->getShapes(other, 256);
+            for (PxU32 j = 0; j < n_o; ++j) {
+                const PxBounds3 jb = PxShapeExt::getWorldBounds(*other[j], *o, 1.0f);
+                if (!jb.intersects(wb)) continue;
+                const PxTransform jp = op * other[j]->getLocalPose();
+                for (size_t i = 0; i < own.size(); ++i) {
+                    if (!own_bounds[i].intersects(jb)) continue;
+                    PxVec3 out;
+                    PxF32 depth = 0.0f;
+                    if (PxGeometryQuery::computePenetration(out, depth, own[i]->getGeometry(), own_pose[i],
+                                                            other[j]->getGeometry(), jp) &&
+                        depth > deepest) {
+                        deepest = depth;
+                        deepest_out = out;
+                    }
+                }
+            }
+            if (deepest <= 0.0f) continue;
+            const int kind = pusher[f] || user_kinematic[f] ? kSinkPusher
+                             : frozen[f]                    ? kSinkFrozen
+                             : chunk[f]                     ? kSinkChunk
+                                                            : kSinkAwake;
+            note(kind, deepest, deepest_out, f, o->getMass(), ob.getCenter().y > mid.y);
+        }
+        int by = kSinkNothing;
+        for (int k = 0; k < kSinkNothing; ++k)
+            if (found[k].down > 0.0f && (by == kSinkNothing || found[k].down > found[by].down)) by = k;
+        ++stat_sink;
+        stat_sink_fast += fast ? 1 : 0;
+        ++stat_sink_by[by];
+        if (sink_detail_logged >= kSinkDetailLogs) return;
+        ++sink_detail_logged;
+        static const char* const kKindNames[kSinkKinds] = {"the static world", "frozen pieces", "awake pieces",
+                                                           "loose chunks", "pushers", "nothing"};
+        char what[768] = "";
+        int at = 0;
+        for (int k = 0; k < kSinkNothing; ++k) {
+            const Near& n = found[k];
+            if (!n.count || at >= int(sizeof(what)) - 160) continue;
+            const char* way = n.out_y < -0.5f ? "down" : n.out_y > 0.5f ? "up" : "sideways";
+            if (k == kSinkStatic)
+                at += snprintf(what + at, sizeof(what) - at, "; %s %u, deepest %.0f cm, out %s (it lies %s)", kKindNames[k],
+                               n.count, double(n.depth) * 100.0, way, n.above ? "above" : "below");
+            else
+                at += snprintf(what + at, sizeof(what) - at, "; %s %u, deepest %.0f cm, out %s (slot %u, %.0f kg, %s)",
+                               kKindNames[k], n.count, double(n.depth) * 100.0, way, n.slot, double(n.mass),
+                               n.above ? "above" : "below");
+        }
+        const PxVec3 d = wb.getDimensions();
+        logf("piece going under the ground: slot %u %s, %.0f kg, size %.2f x %.2f x %.2f m, middle %.2f m under the ground "
+             "(top %.2f m over it), %.2f m/s (down %.2f)%s, at (%.1f, %.1f, %.1f), %u steps old, awake %u; %.0f cm into the "
+             "ground; pressed down most by %s%s",
+             s, chunk[s] ? "chunk" : "piece", double(a->getMass()), double(d.x), double(d.y), double(d.z),
+             double(ground - mid.y), double(wb.maximum.y - ground), double(v.magnitude()), double(-v.y),
+             fast ? ", fast" : "", double(mid.x), double(mid.y), double(mid.z), step_index - born_step[s],
+             step_index - awake_since[s], double(into_ground) * 100.0, kKindNames[by], what);
+    }
+
     uint32_t stat_rescued = 0;
     // OpenRFG64: a piece put back that falls through again within kRescueAgainS is frozen where it was put back. Where
     // the ground does not hold it (the static world there not in the host yet, a hole the ray does not see), it fell,
@@ -2652,7 +2792,17 @@ struct Host {
             const PxVec3 mid = t.transform(body_mid[s]);
             float ground = 0.0f;
             bool near_edge = false;
-            if (!ground_height(mid, ground, near_edge, &terrain_hint[s]) || mid.y > ground - rescue_depth) continue;
+            if (!ground_height(mid, ground, near_edge, &terrain_hint[s])) {
+                ground_side[s] = kSideUnknown;
+                continue;
+            }
+            if (mid.y >= ground - kTerrainCrossMargin) {
+                ground_side[s] = kSideAbove;
+                continue;
+            }
+            if (ground_side[s] == kSideAbove) tell_sinking(s, a, mid, ground);  // gone under since the last look
+            ground_side[s] = kSideBelow;
+            if (mid.y > ground - rescue_depth) continue;
             const PxBounds3 wb = a->getWorldBounds(1.0f);
             const PxVec3 half = wb.getExtents().maximum(PxVec3(0.01f));
             const PxVec3 c = wb.getCenter();
@@ -3256,6 +3406,13 @@ struct Host {
                  "under the ground; %zu height fields", stat_terrain_caught, stat_terrain_fast, stat_terrain_edge,
                  double(kTerrainEdgeReach), stat_terrain_again, double(kTerrainAgainS), stat_terrain_floor, terrains.size());
         stat_terrain_caught = stat_terrain_fast = stat_terrain_edge = stat_terrain_again = stat_terrain_floor = 0;
+        if (stat_sink)
+            logf("  pieces going under the ground: %u (%u moving more than half their size in a step); pressed down most by "
+                 "the static world %u, frozen pieces %u, awake pieces %u, loose chunks %u, pushers %u; by nothing found %u",
+                 stat_sink, stat_sink_fast, stat_sink_by[kSinkStatic], stat_sink_by[kSinkFrozen], stat_sink_by[kSinkAwake],
+                 stat_sink_by[kSinkChunk], stat_sink_by[kSinkPusher], stat_sink_by[kSinkNothing]);
+        stat_sink = stat_sink_fast = 0;
+        for (uint32_t& n : stat_sink_by) n = 0;
         stat_rescued_frozen = 0;
         stat_hull_thickened = stat_hull_boxes = stat_no_shape = stat_inertia_fixed = stat_born_frozen = 0;
         stat_rescued = 0;
