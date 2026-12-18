@@ -346,7 +346,8 @@ struct Host {
     // motion while the steps take longer than their period)
     bool late_steps = true;
     // OpenRFG (VOM): Control::rescue_depth_m ([Experiment] PhysXRescueDepthM): 0 the terrain guard and rescue_fallen put
-    // pieces back near the ground; above 0 neither does, and rescue_lost puts back only a piece that deep under it.
+    // pieces back onto the ground; above 0 the terrain guard holds a piece pressed into the ground where it is (and puts
+    // back on top only one that went through it fast), and rescue_lost puts back a piece that deep under it.
     float rescue_depth = 0.0f;
 
     PxFoundation* foundation = nullptr;
@@ -586,8 +587,9 @@ struct Host {
              gpu ? "GPU" : "CPU", cpu_threads, 1.0 / dt, late_steps ? "a late one covers more time" : "each the same time",
              max_bodies, change_every);
         if (rescue_depth > 0.0f)
-            logf("pieces under the ground: put back only once %.0f m under it, onto what is there from above (no terrain "
-                 "guard)", double(rescue_depth));
+            logf("pieces under the ground: one pressed into it is held there (frozen when pressed in again within a second), "
+                 "one through it fast goes back on top, one %.0f m under it onto what is there from above",
+                 double(rescue_depth));
         else
             logf("pieces under the ground: the terrain guard puts them back at once, and those falling fast under it go "
                  "back ten times a second");
@@ -2516,7 +2518,15 @@ struct Host {
              failed ? "FAILED for some" : "found all", double(worst));
         if (failed) logf("terrain guard check: %u lookups failed", failed);
     }
-    void guard_terrain() {
+    // OpenRFG (VOM), hold (PhysXRescueDepthM above 0): a piece pressed into the ground slowly stays where it is, its
+    // middle at kTerrainCrossMargin under it, its motion into it gone; pressed in again within kTerrainAgainS, it is
+    // frozen there, and what pressed it rests on it. A height field holds nothing whose middle is under its surface
+    // (Havok's ground, solid under it, pushes it back up): a piece pressed in by a frozen piece, a heavy one (450 kg on
+    // 1 kg) or a loose chunk went through, and put back on top it went right back under the same thing, falling and
+    // rising for ever (the user, 2026-12-17; in replays 3 in 4 catches the same piece again within a second). One that
+    // went through fast (more than half its size in a step) is put back on top as before: nothing pressed it.
+    uint32_t stat_terrain_held = 0, stat_terrain_held_frozen = 0;
+    void guard_terrain(bool hold) {
         if (terrains.empty()) return;
         HOST_ZONE("host.terrain_guard");
         for (Terrain& t : terrains)
@@ -2557,28 +2567,42 @@ struct Host {
             // Through: its lowest point goes just onto the ground (as rescue_fallen does), its motion into it is gone.
             PxVec3 v = a->getLinearVelocity();
             const float travel = v.magnitude() * dt;
+            const bool fast = travel > 0.5f * wb.getDimensions().minElement();
+            const bool held = hold && !fast;
             if (terrain_detail_logged < 40) {
                 ++terrain_detail_logged;
                 const PxVec3 d = wb.getDimensions();
-                const bool again = terrain_caught_step[s] != kNeverCaught;
+                const bool before = terrain_caught_step[s] != kNeverCaught;
                 logf("terrain guard catch: slot %u %s, %.0f kg, size %.2f x %.2f x %.2f m, middle %.2f m under the ground "
-                     "(top %.2f m over it), speed %.2f m/s (down %.2f), origin %.2f m off its middle, at (%.1f, %.1f, %.1f)%s",
+                     "(top %.2f m over it), speed %.2f m/s (down %.2f), origin %.2f m off its middle, at (%.1f, %.1f, %.1f)%s%s",
                      s, chunk[s] ? "chunk" : "piece", double(a->getMass()), double(d.x), double(d.y), double(d.z),
                      double(ground - mid.y), double(wb.maximum.y - ground), double(v.magnitude()), double(-v.y),
                      double((mid - t.p).magnitude()), double(mid.x), double(mid.y), double(mid.z),
-                     again ? ", caught before" : "");
+                     before ? ", caught before" : "", hold ? (held ? "; held there" : "; put back on top") : "");
             }
             const uint32_t again_steps = uint32_t(kTerrainAgainS / std::max(dt, 1e-3f));
+            const bool again = terrain_caught_step[s] != kNeverCaught && step_index - terrain_caught_step[s] <= again_steps;
             // What pressed it under, for a first catch (the same piece again is the same story).
-            if (terrain_caught_step[s] == kNeverCaught || step_index - terrain_caught_step[s] > again_steps)
-                tell_sinking(s, a, mid, ground);
-            a->setGlobalPose(PxTransform(t.p + PxVec3(0.0f, ground + 0.02f - wb.minimum.y, 0.0f), t.q));
+            if (!again) tell_sinking(s, a, mid, ground);
+            if (held) {
+                // 1 cm over the line: caught again only if it goes on sinking, not by rounding.
+                a->setGlobalPose(PxTransform(t.p + PxVec3(0.0f, ground - kTerrainCrossMargin + 0.01f - mid.y, 0.0f), t.q));
+                a->setAngularVelocity(PxVec3(0.0f));
+                ++stat_terrain_held;
+                if (again && !freeze_pending[s]) {
+                    freeze_pending[s] = 1;  // frozen with the next changes, where it is held
+                    freeze_list.push_back(s);
+                    ++stat_terrain_held_frozen;
+                }
+            } else {
+                a->setGlobalPose(PxTransform(t.p + PxVec3(0.0f, ground + 0.02f - wb.minimum.y, 0.0f), t.q));
+            }
             if (v.y < 0.0f) v.y = 0.0f;
             a->setLinearVelocity(v);
             ++stat_terrain_caught;
-            if (travel > 0.5f * wb.getDimensions().minElement()) ++stat_terrain_fast;
+            if (fast) ++stat_terrain_fast;
             if (near_edge) ++stat_terrain_edge;
-            if (terrain_caught_step[s] != kNeverCaught && step_index - terrain_caught_step[s] <= again_steps) ++stat_terrain_again;
+            if (again) ++stat_terrain_again;
             terrain_caught_step[s] = step_index;
         }
     }
@@ -2764,14 +2788,14 @@ struct Host {
             rescued_step[s] = step_index;
         }
     }
-    // OpenRFG (VOM), PhysXRescueDepthM above 0: in place of the terrain guard and rescue_fallen, a piece goes back only
-    // once it is lost, its middle that deep under the ground straight above or below it. Near the ground both put
-    // pieces back where something had pushed them under: a chunk pressed down by a static over it, or two chunks in each
-    // other, went down at the solver's kMaxDepenetration, went back onto the ground under the same thing and down again,
-    // every 0.4 s for minutes (the user saw chunks fall and rise for ever; three in four of a session's catches were the
-    // same piece again within a second). Under the ground a piece is out of sight. Lost, it goes onto whatever is at its
-    // place: a box of its bounds swept down onto the static world from high over the ground, so onto what pressed it
-    // down rather than under it again. The pieces are not in the scene's queries: one it lands in moves apart from it.
+    // OpenRFG (VOM), PhysXRescueDepthM above 0: in place of rescue_fallen (the terrain guard holds what is pressed into
+    // the ground, guard_terrain(hold)), a piece still under the ground goes back only once it is lost, its middle that
+    // deep under the ground straight above or below it: one under it from the start, or through it some other way.
+    // Near the ground both put pieces back where something had pushed them under, and they went down again, every
+    // 0.4 s for minutes (the user saw chunks fall and rise for ever). Under the ground a piece is out of sight. Lost, it
+    // goes onto whatever is at its place: a box of its bounds swept down onto the static world from high over the
+    // ground, so onto what pressed it down rather than under it again. The pieces are not in the scene's queries: one it
+    // lands in moves apart from it.
     static constexpr float kRescueFromM = 150.0f;  // the box starts this far over the ground there
     uint32_t rescue_logged = 0;                    // the first rescues are told one by one
     // A piece put back again within this is frozen there: the fall back down to rescue_depth, and kRescueAgainS more.
@@ -2792,17 +2816,7 @@ struct Host {
             const PxVec3 mid = t.transform(body_mid[s]);
             float ground = 0.0f;
             bool near_edge = false;
-            if (!ground_height(mid, ground, near_edge, &terrain_hint[s])) {
-                ground_side[s] = kSideUnknown;
-                continue;
-            }
-            if (mid.y >= ground - kTerrainCrossMargin) {
-                ground_side[s] = kSideAbove;
-                continue;
-            }
-            if (ground_side[s] == kSideAbove) tell_sinking(s, a, mid, ground);  // gone under since the last look
-            ground_side[s] = kSideBelow;
-            if (mid.y > ground - rescue_depth) continue;
+            if (!ground_height(mid, ground, near_edge, &terrain_hint[s]) || mid.y > ground - rescue_depth) continue;
             const PxBounds3 wb = a->getWorldBounds(1.0f);
             const PxVec3 half = wb.getExtents().maximum(PxVec3(0.01f));
             const PxVec3 c = wb.getCenter();
@@ -3208,9 +3222,10 @@ struct Host {
         run_pushers();
         if (rescue_depth > 0.0f) {
             rescue_lost();
+            guard_terrain(true);
         } else {
             rescue_fallen();
-            guard_terrain();
+            guard_terrain(false);
         }
         while (!gentle.empty() && step_index >= gentle.front().second) {  // the usual speed again
             const auto [g, ends] = gentle.front();
@@ -3405,7 +3420,12 @@ struct Host {
                  "in a step, %u within %.0f m of a height field's edge, %u caught again within %.0f s); %u left on a floor "
                  "under the ground; %zu height fields", stat_terrain_caught, stat_terrain_fast, stat_terrain_edge,
                  double(kTerrainEdgeReach), stat_terrain_again, double(kTerrainAgainS), stat_terrain_floor, terrains.size());
+        if (stat_terrain_held)
+            logf("  terrain guard: of them held where they were pressed in %u (%u of them frozen there, pressed in again "
+                 "within %.0f s), the rest put back on top",
+                 stat_terrain_held, stat_terrain_held_frozen, double(kTerrainAgainS));
         stat_terrain_caught = stat_terrain_fast = stat_terrain_edge = stat_terrain_again = stat_terrain_floor = 0;
+        stat_terrain_held = stat_terrain_held_frozen = 0;
         if (stat_sink)
             logf("  pieces going under the ground: %u (%u moving more than half their size in a step); pressed down most by "
                  "the static world %u, frozen pieces %u, awake pieces %u, loose chunks %u, pushers %u; by nothing found %u",
