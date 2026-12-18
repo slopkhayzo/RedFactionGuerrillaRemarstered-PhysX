@@ -210,7 +210,8 @@ struct Config {
     bool exp_physx_chunk_wake_ahead = true;        // a chunk wakes only the rubble ahead of it and on it, not all round it
     bool exp_physx_late_steps = true;              // OpenRFG (VOM): a late step covers the real time since the last (up to 2 steps')
     // OpenRFG (VOM): 0 pieces under the ground go back onto it near it (the host's terrain guard and its rescue of those
-    // falling fast); N a piece goes back only once its middle is N m under the ground, onto what is there from above.
+    // falling fast); N a piece pressed into the ground is held there (frozen if pressed in again), one through it fast
+    // goes back on top, and one N m under it goes back onto what is there from above.
     // Here 200 when not set (the user's choice; VOM's code keeps 0, gamerscruffy's): near the ground a piece went back
     // right under what had pushed it down, and fell and rose for ever.
     int exp_physx_rescue_depth_m = 200;
