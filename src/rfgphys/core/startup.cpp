@@ -110,8 +110,8 @@ void run(const std::wstring& dir, bool launch_physx) {
     const bool full = !rfg::is_openrfg64();
     if (!full)
         LOG("OpenRFG64: only the converted modules run (PhysX bridge, world mirror, debris offload, render routing, hang "
-            "watch, and the record/replay harness when Harness.Mode is set); experiments, tests, telemetry and keep_debris "
-            "stay off");
+            "watch, the fly camera when FlyCamera.Enabled is set, and the record/replay harness when Harness.Mode is "
+            "set); experiments, tests, telemetry and keep_debris stay off");
     // OpenRFG64: the record/replay harness and the automation it drives the menus with are converted too.
     if (full || cfg.harness_mode != 0) automation::install(cfg);
     if (full) {
@@ -146,7 +146,8 @@ void run(const std::wstring& dir, bool launch_physx) {
         viewpoints::install(cfg);
     }
     if (full || cfg.harness_mode != 0) harness::install(cfg);
-    if (full) fly_camera::install(cfg);  // never with the harness: both take over the game's input
+    // Never with the harness (both take over the game's input). OpenRFG64: converted too (its camera's optional layouts).
+    fly_camera::install(cfg);
     hang_watch::start(cfg);
     if (full) address_space::install(cfg);
     if (!hooks::enable_all()) return;

@@ -192,3 +192,11 @@ RFG_LAYOUT_O(input_controller_infos, 0x11AC, "keen::InputSystem", "controllerInf
 RFG_LAYOUT_O(input_controller_info_next, 0x11C4, "keen::InputSystem", "controllerInfos[1]", 0)  // the stride: next - first
 RFG_LAYOUT_O(graphics_current_swapchain, 0x20348, "keen::GraphicsSystem", "pCurrentSwapChain", 0)
 RFG_LAYOUT_O(render_swapchain_dxgi, 0x13C, "keen::RenderSwapChain", "pSwapChain", 0)
+
+// ---- the fly camera (dev/fly_camera.cpp). Optional: a build without them keeps the fly camera off, not the plugin.
+// rfg_camera: real_fov; render_pos and render_orient, the view drawn (game_render_setup_frame hands them to the render
+// camera); and whether the culling frustum of the game's visibility tests is up to date.
+RFG_LAYOUT_O(camera_real_fov, 0xBC, "rfg_camera", "real_fov", 0)
+RFG_LAYOUT_O(camera_render_pos, 0x10C, "rfg_camera", "render_pos", 0)
+RFG_LAYOUT_O(camera_render_orient, 0x118, "rfg_camera", "render_orient", 0)  // rvec, uvec (+0xC), fvec (+0x18)
+RFG_LAYOUT_O(camera_culling_valid, 0x808, "rfg_camera", "culling_frustum_valid", 0)

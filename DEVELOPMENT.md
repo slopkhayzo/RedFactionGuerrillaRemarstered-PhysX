@@ -288,6 +288,13 @@ far from the player, places show their distant versions. It is not installed wit
 uses F10 too. The remaster has a free camera of its own (`s_freeCamera`, `overwriteFreeCamera` in `render_frame`,
 moved by `DebugAxisInput`), but nothing turns it on.
 
+It runs in OpenRFG64 too: `Rfg_camera`'s four fields are optional layouts there (`game/layout.inc`; a build without
+them keeps the fly camera off, as it logs), the input state is the same 0x444 bytes, and controls_poll's call of
+input_poll is found in the code, as the harness finds it. A game that builds rfgphys in can drive it
+(`fly_camera::available`, `flying`, `request`) and hold it while a menu of its own has the keyboard and the mouse
+(`set_hold`): OpenRFG64 VOM's debug menu (F1) flies it from its FREE CAMERA row when it is on, in place of VOM's
+own free camera.
+
 ## Play sessions and recordings
 
 `tools\queue_play.ps1` puts a session at the keyboard into the queue: it waits for its turn, beeps, starts the game,
