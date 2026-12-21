@@ -18,8 +18,17 @@ What it does
   pieces around. Mods that widen the sledgehammer's blow (Sledge's Sledgehammer Shockwave) throw the rubble too.
 - Flying and falling debris still smashes what it hits, as in the game: new pieces stay with the game's own physics
   for two seconds before PhysX takes them over.
+- In the heaviest moments the debris keeps its speed: a PhysX step that starts late covers the time since the one
+  before, up to two steps' worth ([Experiment] PhysXLateSteps).
+- A piece pressed into the ground under a pile stays where it is, partly in it; one thrown through the ground goes
+  back on top, and one that still ends up deep under it comes back onto what is there ([Experiment]
+  PhysXRescueDepthM).
 - The game's own physics (Havok) runs on several CPU cores.
 - Tweaks for heavy scenes: no GPU occlusion queries, and small far-away objects cast no shadows.
+- The display menu's general page gets two rows: PHYSICS (HAVOK or PHYSX) and KEEP DEBRIS, changed from the main menu
+  and taken at the game's next start ([Menu]).
+- The mod also runs in OpenRFG64, the game rebuilt as a 64-bit program, as a 64-bit plugin (PhysX then on a thread of
+  the game's own process); that build comes with OpenRFG64's packages.
 
 Works in the campaign and in Wrecking Crew. Its changes are never applied in multiplayer.
 
@@ -56,7 +65,10 @@ first). To update this mod later, extract the archive without the loader.
 
 Settings
 --------
-scripts\rfgphys.ini, explained in the file. Enabled=0 turns the mod off without uninstalling it.
+scripts\rfgphys.ini, explained in the file. Enabled=0 turns the mod off without uninstalling it. The display menu's
+PHYSICS and KEEP DEBRIS rows set [Experiment] PhysX and KeepDebris, from the main menu, for the game's next start.
+[FlyCamera] is a free camera for screenshots, off as it ships: rfgrt (the path tracing mod) has the same one, on in its
+settings; keep only one of them on.
 
 Uninstall
 ---------
@@ -74,11 +86,11 @@ Known limitations
 -----------------
 - Debris lying in an area you leave far behind (roughly half a kilometre and more) is removed when the game unloads
   that area, as the game does with its own debris. Destroyed buildings stay destroyed.
-- A few percent of the pieces can fall through the ground just after an area loads, and disappear.
+- A piece pressed into the ground under a pile can stay partly in it (see PhysXRescueDepthM in the settings).
 - Vehicles and walkers push the pieces but do not feel them: they plough through piles instead of riding over them.
 - Where fresh debris lands in a pile, the pile can bubble for a moment, pieces rising and settling again.
-- In the heaviest moments, with tens of thousands of pieces moving at once, the debris moves in slow motion for a
-  while instead of the frame rate dropping.
+- In the heaviest moments, with tens of thousands of pieces moving at once, a step covers at most two steps' worth of
+  time: past that the debris moves in slow motion for a while instead of the frame rate dropping.
 - PhysX keeps up to 65,536 pieces; past that the farthest from you are removed. PhysXMaxBodies in the settings raises
   it, at the cost of graphics memory and of the game's own memory, which is short: the game is a 32-bit program and
   can address 4 GB whatever your PC has. Each slot takes about 0.4 KB of it, used or not. About 125,000 is the

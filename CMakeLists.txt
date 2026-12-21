@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(rfgphys VERSION 0.5.0 LANGUAGES C CXX)
+project(rfgphys VERSION 0.6.0 LANGUAGES C CXX)
 
 # OpenRFG64: an x64 build for OpenRFG64 (a 64-bit OpenRFG). The upstream plugin is 32-bit only.
 if(CMAKE_SIZEOF_VOID_P EQUAL 8)
