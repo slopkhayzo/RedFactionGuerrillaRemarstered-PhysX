@@ -214,6 +214,7 @@ void logf(const char* fmt, ...) {
 // for PhysX's GPU module, which has no symbols here).
 std::atomic<int64_t> g_last_progress_qpc{0};  // the main loop's last finished step (or start)
 HANDLE g_main_thread = nullptr;
+std::atomic<bool> g_host_stop{false};  // the heartbeat thread ends with the main loop (in the game's process)
 
 // Walks a thread's stack from `ctx` and logs its frames.
 void log_stack(HANDLE thread, CONTEXT& ctx, bool suspended) {
@@ -296,6 +297,15 @@ struct Shared {
     uint32_t tail = 0;
     uint32_t back = 0;  // the snapshot buffer the host writes next (the game starts with 2, latest with 1)
 
+    Shared() = default;
+    Shared(const Shared&) = delete;
+    Shared& operator=(const Shared&) = delete;
+    // In the game's process the core may run again: its view and handle go with it.
+    ~Shared() {
+        if (base) UnmapViewOfFile(base);
+        if (mapping) CloseHandle(mapping);
+    }
+
     bool open(const wchar_t* name) {
         mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name);
         if (!mapping) return false;
@@ -328,7 +338,17 @@ struct Body {
 struct Host {
     Shared sh;
     uint32_t max_bodies = 0;
-    float dt = 1.0f / 60.0f;
+    float dt = 1.0f / 60.0f;       // this step's time (base_dt, longer when the steps fall behind: the main loop)
+    float base_dt = 1.0f / 60.0f;  // OpenRFG64: 1 / StepHz
+    uint32_t stat_stretched = 0;   // steps since the last report that covered more than base_dt
+    // OpenRFG (VOM): whether a late step covers more time (Control::late_steps, [Experiment] PhysXLateSteps): its longer
+    // dt (up to kMaxStretch steps') changed how the piles settle and the debris flies; off, every step is base_dt (slow
+    // motion while the steps take longer than their period)
+    bool late_steps = true;
+    // OpenRFG (VOM): Control::rescue_depth_m ([Experiment] PhysXRescueDepthM): 0 the terrain guard and rescue_fallen put
+    // pieces back onto the ground; above 0 the terrain guard holds a piece pressed into the ground where it is (and puts
+    // back on top only one that went through it fast), and rescue_lost puts back a piece that deep under it.
+    float rescue_depth = 0.0f;
 
     PxFoundation* foundation = nullptr;
     PxPhysics* physics = nullptr;
@@ -350,6 +370,7 @@ struct Host {
     // becomes kinematic until an explosion or the player comes near it. That cuts the pile's island apart, so the
     // rest can sleep, and the game stops moving its render instance.
     static constexpr float kFreezeSeconds = 1.0f;
+    static constexpr float kMaxStretch = 2.0f;  // OpenRFG64: a late step covers at most this many steps' time
     static constexpr float kCalmSpeed = 0.15f, kCalmSpin = 0.5f;
     // Or a piece that went nowhere for as long (less than kStillDist, turned less than 12 degrees): one rocking in
     // place in a pile never slows down enough to be calm (a thousand of them rocked in a Wrecking Crew match, the
@@ -498,6 +519,8 @@ struct Host {
     double stat_since_ms = 0, stat_since_sim = 0;  // the last report: for how fast the world went since
     uint32_t stat_cmd_latency_n = 0;
     FILE* steps_csv = nullptr;
+    bool in_process = false;  // the core on a thread of the game (rfgphysx_core.dll)
+    bool test_failed = false; // TestCrash there: the core ends as a failed one would
 
     bool init_physx(uint32_t backend) {
         foundation = PxCreateFoundation(PX_PHYSICS_VERSION, g_allocator, g_errors);
@@ -559,9 +582,17 @@ struct Host {
         }
         scene = physics->createScene(sd);
         if (!scene) return fail("createScene failed");
-        logf("PhysX %d.%d.%d scene ready: %s dynamics, %u CPU threads, TGS solver, %.0f Hz steps, at most %u body slots, bodies "
-             "change every %u steps", PX_PHYSICS_VERSION_MAJOR, PX_PHYSICS_VERSION_MINOR, PX_PHYSICS_VERSION_BUGFIX,
-             gpu ? "GPU" : "CPU", cpu_threads, 1.0 / dt, max_bodies, change_every);
+        logf("PhysX %d.%d.%d scene ready: %s dynamics, %u CPU threads, TGS solver, %.0f Hz steps (%s), at most %u body slots, "
+             "bodies change every %u steps", PX_PHYSICS_VERSION_MAJOR, PX_PHYSICS_VERSION_MINOR, PX_PHYSICS_VERSION_BUGFIX,
+             gpu ? "GPU" : "CPU", cpu_threads, 1.0 / dt, late_steps ? "a late one covers more time" : "each the same time",
+             max_bodies, change_every);
+        if (rescue_depth > 0.0f)
+            logf("pieces under the ground: one pressed into it is held there (frozen when pressed in again within a second), "
+                 "one through it fast goes back on top, one %.0f m under it onto what is there from above",
+                 double(rescue_depth));
+        else
+            logf("pieces under the ground: the terrain guard puts them back at once, and those falling fast under it go "
+                 "back ten times a second");
         return true;
     }
 
@@ -570,6 +601,26 @@ struct Host {
         sh.message(what);
         sh.control->host_state.store(uint32_t(ipc::HostState::Failed), std::memory_order_release);
         return false;
+    }
+
+    // In the game's process the core can start again (a game's backend switches PhysX off and on at its main menu):
+    // everything PhysX made goes, in the order of its snippets, the foundation last (a second PxCreateFoundation needs
+    // it gone). The steps are synchronous (simulate, then fetchResults), so none is in flight here.
+    void release_physx() {
+        if (scene) reset();  // bodies, statics, shapes and the cooked meshes
+        if (scene) scene->release();
+        scene = nullptr;
+        if (material) material->release();
+        material = nullptr;
+        if (dispatcher) dispatcher->release();
+        dispatcher = nullptr;
+        if (physics) physics->release();
+        physics = nullptr;
+        if (cuda) cuda->release();
+        cuda = nullptr;
+        if (foundation) foundation->release();
+        foundation = nullptr;
+        logf("PhysX released");
     }
 
     // A CUDA failure (a pinned allocation PhysX could not get leaves it writing through a null buffer) puts the context
@@ -815,6 +866,10 @@ struct Host {
         pusher_woke_at.resize(cap, ipc::BodyPose{});
         blow_of.resize(cap, 0);
         pusher_mid.resize(cap, PxVec3(0.0f));
+        ground_side.resize(cap, kSideUnknown);
+        body_mid.resize(cap, PxVec3(0.0f));
+        terrain_hint.resize(cap, 0);
+        terrain_caught_step.resize(cap, kNeverCaught);
         pusher_half.resize(cap, 0.0f);
         pusher_wakes.resize(cap, 0);
         pusher_woken.resize(cap, 0);
@@ -826,6 +881,7 @@ struct Host {
         moved_late.resize(cap, 0);
         freeze_pending.resize(cap, 0);
         thaw_pending.resize(cap, 0);
+        rescued_step.resize(cap, kNeverRescued);
         if (capacity) logf("slots: the tables follow the game's slots to %u (of %u at most)", cap, max_bodies);
         capacity = cap;
         sh.control->slots_capacity.store(cap, std::memory_order_relaxed);
@@ -913,6 +969,17 @@ struct Host {
             all_bounds.include(b);
         }
         body_radius[c.slot] = radius;
+        {
+            // OpenRFG64: every body's middle in its own frame, for the terrain guard: a piece's origin can lie well off
+            // the piece (a chunk's is its building's), and held against the ground it told the wrong side.
+            PxBounds3 local = PxBounds3::empty();
+            for (PxShape* shape : it->second) {
+                PxBounds3 b;
+                PxGeometryQuery::computeGeomBounds(b, shape->getGeometry(), shape->getLocalPose(), 0.0f, 1.0f);
+                local.include(b);
+            }
+            body_mid[c.slot] = local.isEmpty() ? PxVec3(0.0f) : local.getCenter();
+        }
         if (pusher[c.slot] || chunk[c.slot]) {
             PxBounds3 local = PxBounds3::empty();
             for (PxShape* shape : it->second) {
@@ -925,11 +992,15 @@ struct Host {
             if (chunk[c.slot]) a->setMaxAngularVelocity(kChunkMaxSpeed / std::max(pusher_half[c.slot], 1.0f));
         }
         calm[c.slot] = 0;
+        ground_side[c.slot] = kSideUnknown;
+        terrain_hint[c.slot] = 0;
+        terrain_caught_step[c.slot] = kNeverCaught;
         awake_since[c.slot] = step_index;
         still_from[c.slot].pos = c.pos;
         still_from[c.slot].rot = {pose.q.x, pose.q.y, pose.q.z, pose.q.w};
         still_step[c.slot] = step_index;
         born_step[c.slot] = step_index;
+        rescued_step[c.slot] = kNeverRescued;
         born_excused[c.slot] = c.lin_vel.y > kBubbleSpeed ? 1 : 0;
         bodies[c.slot].actor = a;
         pending_add.push_back(a);
@@ -1102,7 +1173,10 @@ struct Host {
 
     void release_group(Group& g) {
         for (PxRigidStatic* st : g.pieces) st->release();
-        for (PxRigidStatic* st : g.actors) st->release();
+        for (PxRigidStatic* st : g.actors) {
+            forget_terrain(st);
+            st->release();
+        }
         count_statics(-int(g.shape_count));
         g = Group{};
     }
@@ -1833,10 +1907,25 @@ struct Host {
         ++stat_cooked;
         const PxTransform pose(PxVec3(c.origin.x, c.origin.y, c.origin.z), PxQuat(c.rot.x, c.rot.y, c.rot.z, c.rot.w).getNormalized());
         PxRigidStatic* st = physics->createRigidStatic(pose);
-        PxRigidActorExt::createExclusiveShape(*st, PxHeightFieldGeometry(hf, PxMeshGeometryFlags(), c.height_scale, c.row_scale,
-                                                                         c.column_scale), *material);
-        hf->release();
+        PxShape* shape = PxRigidActorExt::createExclusiveShape(*st, PxHeightFieldGeometry(hf, PxMeshGeometryFlags(), c.height_scale,
+                                                                                          c.row_scale, c.column_scale), *material);
+        // OpenRFG64: contacts with the ground from kTerrainContactOffset away (a pair's distance is the sum of its
+        // shapes' offsets), so a piece pushed or thrown at it has them before it gets there: at the default (2 cm)
+        // a piece crossed the surface between two steps and was under the ground. Only the narrow phase pays: the
+        // height field's bounds already span its cell, so no pair is added.
+        if (shape) shape->setContactOffset(kTerrainContactOffset);
         add_static_actor(c.group, st);
+        Terrain t;
+        t.st = st;
+        t.hf = hf;  // our reference (from PxCreateHeightField), given back in forget_terrain
+        t.pose = pose;
+        t.height_scale = c.height_scale;
+        t.row_scale = c.row_scale;
+        t.column_scale = c.column_scale;
+        t.rows = float(c.rows - 1);
+        t.columns = float(c.columns - 1);
+        t.bounds = st->getWorldBounds();
+        terrains.push_back(t);
         logf("height field %u x %u (cells %.2f x %.2f m, height step %.4f m) for group %u", c.rows, c.columns,
              double(c.row_scale), double(c.column_scale), double(c.height_scale), c.group);
     }
@@ -2126,7 +2215,28 @@ struct Host {
     // A chunk (ahead): only what it is about to reach, each block by how it moves, and what lies on it. The rubble beside a chunk
     // going down cannot be touched by it, and nearly all wakes went nowhere (research/docs/08 §18).
     bool chunk_wake_ahead = true;  // Control::chunk_wake_ahead
-    uint32_t wake_near_parts(PxRigidDynamic* a, float reach, bool ahead = false) {
+    // How a body moves, for wake_near_parts: its velocity at `about` and its spin.
+    struct Motion {
+        PxVec3 lin, ang, about;
+    };
+    // OpenRFG64: a kinematic pusher's motion over its last step, from its poses (its own velocities are not the game
+    // body's). A windmill's blades (a chunk on a constraint, kinematic here) woke everything up to 12 m round the
+    // whole rotor on every step, as a pusher without an ahead: the rubble under it bounced for good.
+    Motion pose_motion(const ipc::BodyPose& p) const {
+        Motion m{PxVec3(0.0f), PxVec3(0.0f), PxVec3(p.pos.x, p.pos.y, p.pos.z)};
+        if (dt <= 0.0f) return m;
+        m.lin = PxVec3(p.pos.x - p.prev_pos.x, p.pos.y - p.prev_pos.y, p.pos.z - p.prev_pos.z) / dt;
+        const PxQuat qa(p.prev_rot.x, p.prev_rot.y, p.prev_rot.z, p.prev_rot.w), qb(p.rot.x, p.rot.y, p.rot.z, p.rot.w);
+        PxQuat d = qb * qa.getConjugate();
+        if (d.w < 0.0f) d = -d;  // the short way round
+        float angle = 0.0f;
+        PxVec3 axis(0.0f);
+        d.toRadiansAndUnitAxis(angle, axis);
+        if (std::isfinite(angle) && angle > 1e-6f) m.ang = axis * (angle / dt);
+        return m;
+    }
+
+    uint32_t wake_near_parts(PxRigidDynamic* a, float reach, bool ahead = false, const Motion* motion = nullptr) {
         part_blocks.clear();
         PxShape* parts[256];
         const PxU32 total = a->getNbShapes();
@@ -2140,8 +2250,8 @@ struct Host {
             }
         }
         uint32_t woken = 0;
-        const PxVec3 com = (a->getGlobalPose() * a->getCMassLocalPose()).p;
-        const PxVec3 lin = a->getLinearVelocity(), ang = a->getAngularVelocity();
+        const PxVec3 com = motion ? motion->about : (a->getGlobalPose() * a->getCMassLocalPose()).p;
+        const PxVec3 lin = motion ? motion->lin : a->getLinearVelocity(), ang = motion ? motion->ang : a->getAngularVelocity();
         const float look = (kPushLookahead + float(change_every - 1)) * dt;
         for (auto& [key, b] : part_blocks) {
             const PxVec3 v = lin + ang.cross(b.getCenter() - com);
@@ -2187,8 +2297,10 @@ struct Host {
             if (pusher_moved(s, at.pos, at.rot, p.pos, p.rot) < kPushStep) continue;
             at = p;
             const float speed_per_step = pusher_moved(s, p.prev_pos, p.prev_rot, p.pos, p.rot);
+            // OpenRFG64: every pusher wakes ahead of it, not only a chunk: a kinematic one by its poses' motion.
+            const Motion motion = chunk[s] ? Motion{} : pose_motion(p);
             const uint32_t woken = wake_near_parts(bodies[s].actor, kPushReach + (kPushLookahead + float(change_every - 1)) * std::min(speed_per_step, 2.0f),
-                                                   chunk[s] && chunk_wake_ahead);
+                                                   chunk_wake_ahead, chunk[s] ? nullptr : &motion);
             stat_pushed_awake += woken;
             ++pusher_wakes[s];
             pusher_woken[s] += woken;
@@ -2316,7 +2428,331 @@ struct Host {
     // them against it. Ten times a second, a piece falling fast whose nearest static straight above it is the terrain
     // (seen from below) is put back on top of it, at rest.
     static constexpr float kFallingSpeed = 6.0f;  // m/s downwards
+    // OpenRFG64: the terrain crossing guard. A piece pushed hard into the ground (a vehicle, the player, a falling
+    // chunk) or thrown at it went through: no CCD (see create_body), and a height field holds nothing under its
+    // surface. Each step, every awake piece's middle is held against the ground under it, read from the height
+    // field itself (no ray): one that was above it at the last step and is now more than kTerrainCrossMargin under it
+    // went through, and goes back onto it with its motion into the ground taken away (along it, it keeps moving).
+    // A piece that was already under the ground when it came (a tunnel, a cellar) is left alone.
+    static constexpr float kTerrainContactOffset = 0.25f;  // m
+    static constexpr float kTerrainCrossMargin = 0.1f;     // m
+    static constexpr float kTerrainEdgeReach = 2.0f;       // m: a catch this near a height field's edge is told apart
+    static constexpr uint8_t kSideUnknown = 0, kSideAbove = 1, kSideBelow = 2;
+    struct Terrain {
+        PxRigidStatic* st = nullptr;
+        PxHeightField* hf = nullptr;
+        PxTransform pose = PxTransform(PxIdentity);
+        float height_scale = 1, row_scale = 1, column_scale = 1, rows = 0, columns = 0;
+        PxBounds3 bounds = PxBounds3::empty();
+        bool checked = false;  // check_terrain has held its lookup against ray casts
+    };
+    std::vector<Terrain> terrains;
+    std::vector<uint8_t> ground_side;  // by slot: kSide*, where its middle was at the last step
+    std::vector<PxVec3> body_mid;      // by slot: the middle of its shapes' bounds, in its own frame
+    uint32_t terrain_detail_logged = 0;  // the first catches are told one by one
+    std::vector<uint16_t> terrain_hint;  // by slot: the height field it was over at the last step, looked at first
+    static constexpr uint32_t kNeverCaught = 0xFFFFFFFFu;
+    static constexpr float kTerrainAgainS = 1.0f;  // a catch this soon after the last is told apart (a pusher's crush)
+    std::vector<uint32_t> terrain_caught_step;  // by slot: the step it was last put back
+    uint32_t stat_terrain_caught = 0, stat_terrain_fast = 0, stat_terrain_edge = 0, stat_terrain_again = 0,
+             stat_terrain_floor = 0;
+    void forget_terrain(PxRigidStatic* st) {
+        for (size_t i = 0; i < terrains.size(); ++i) {
+            if (terrains[i].st != st) continue;
+            terrains[i].hf->release();
+            terrains[i] = terrains.back();
+            terrains.pop_back();
+            return;
+        }
+    }
+    // The ground's height under p, from the height field there; false where there is none.
+    bool ground_height(const PxVec3& p, float& height, bool& near_edge, uint16_t* hint = nullptr) const {
+        const size_t n = terrains.size();
+        const size_t first = hint && *hint < n ? *hint : 0;
+        for (size_t k = 0; k < n; ++k) {
+            const size_t i = (first + k) % n;
+            const Terrain& t = terrains[i];
+            if (p.x < t.bounds.minimum.x || p.x > t.bounds.maximum.x || p.z < t.bounds.minimum.z || p.z > t.bounds.maximum.z)
+                continue;
+            const PxVec3 local = t.pose.transformInv(p);
+            const float row = local.x / t.row_scale, column = local.z / t.column_scale;
+            if (!(row >= 0.0f && row <= t.rows && column >= 0.0f && column <= t.columns)) continue;
+            const float h = t.hf->getHeight(row, column) * t.height_scale;
+            height = t.pose.transform(PxVec3(local.x, h, local.z)).y;
+            const float edge_rows = kTerrainEdgeReach / std::fabs(t.row_scale);
+            const float edge_columns = kTerrainEdgeReach / std::fabs(t.column_scale);
+            near_edge = row < edge_rows || row > t.rows - edge_rows || column < edge_columns || column > t.columns - edge_columns;
+            if (hint) *hint = uint16_t(i);
+            return true;
+        }
+        return false;
+    }
+    // Once for each height field: its lookup (ground_height) held against ray casts down onto it, 4 x 4 points, logged.
+    // Metres off, or lookups failing, means the grid is read wrong (rows along x, columns along z, the scales).
+    void check_terrain(Terrain& t) {
+        t.checked = true;
+        const PxQueryFilterData statics_only(PxQueryFlag::eSTATIC);
+        float worst = 0.0f;
+        uint32_t hits = 0, failed = 0;
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j) {
+                const PxVec3 at(t.bounds.minimum.x + (t.bounds.maximum.x - t.bounds.minimum.x) * (0.125f + 0.25f * float(i)),
+                                t.bounds.maximum.y + 1.0f,
+                                t.bounds.minimum.z + (t.bounds.maximum.z - t.bounds.minimum.z) * (0.125f + 0.25f * float(j)));
+                PxRaycastBuffer hit;
+                const float reach = t.bounds.maximum.y - t.bounds.minimum.y + 2.0f;
+                if (!scene->raycast(at, PxVec3(0.0f, -1.0f, 0.0f), reach, hit, PxHitFlag::eDEFAULT, statics_only) ||
+                    !hit.hasBlock || hit.block.actor != t.st)
+                    continue;
+                ++hits;
+                float h = 0.0f;
+                bool edge = false;
+                if (!ground_height(hit.block.position, h, edge)) {
+                    ++failed;
+                    continue;
+                }
+                worst = std::max(worst, std::fabs(h - hit.block.position.y));
+            }
+        logf("terrain guard check: height field at (%.0f, %.0f): %u of 16 rays hit it, lookup %s; worst %.3f m off",
+             double(t.bounds.getCenter().x), double(t.bounds.getCenter().z), hits,
+             failed ? "FAILED for some" : "found all", double(worst));
+        if (failed) logf("terrain guard check: %u lookups failed", failed);
+    }
+    // OpenRFG (VOM), hold (PhysXRescueDepthM above 0): a piece pressed into the ground slowly stays where it is, its
+    // middle at kTerrainCrossMargin under it, its motion into it gone; pressed in again within kTerrainAgainS, it is
+    // frozen there, and what pressed it rests on it. A height field holds nothing whose middle is under its surface
+    // (Havok's ground, solid under it, pushes it back up): a piece pressed in by a frozen piece, a heavy one (450 kg on
+    // 1 kg) or a loose chunk went through, and put back on top it went right back under the same thing, falling and
+    // rising for ever (the user, 2026-12-17; in replays 3 in 4 catches the same piece again within a second). One that
+    // went through fast (more than half its size in a step) is put back on top as before: nothing pressed it.
+    uint32_t stat_terrain_held = 0, stat_terrain_held_frozen = 0;
+    void guard_terrain(bool hold) {
+        if (terrains.empty()) return;
+        HOST_ZONE("host.terrain_guard");
+        for (Terrain& t : terrains)
+            if (!t.checked) check_terrain(t);
+        for (uint32_t s : awake_slots) {
+            if (user_kinematic[s] || frozen[s] || !bodies[s].actor) continue;
+            PxRigidDynamic* a = bodies[s].actor;
+            const PxTransform t = a->getGlobalPose();
+            const PxVec3 mid = t.transform(body_mid[s]);
+            float ground = 0.0f;
+            bool near_edge = false;
+            if (!ground_height(mid, ground, near_edge, &terrain_hint[s])) {
+                ground_side[s] = kSideUnknown;
+                continue;
+            }
+            if (mid.y >= ground - kTerrainCrossMargin) {
+                ground_side[s] = kSideAbove;
+                continue;
+            }
+            if (ground_side[s] != kSideAbove) {
+                ground_side[s] = kSideBelow;  // under the ground from the start: a tunnel or a cellar, left alone
+                continue;
+            }
+            // Something static not of the ground just under it (a tunnel's floor, a cellar, a foundation): it went
+            // there, not through the ground, and is left there.
+            const PxBounds3 wb = a->getWorldBounds(1.0f);
+            {
+                const PxQueryFilterData statics_only(PxQueryFlag::eSTATIC);
+                PxRaycastBuffer hit;
+                const float reach = mid.y - wb.minimum.y + 0.5f;
+                if (scene->raycast(mid, PxVec3(0.0f, -1.0f, 0.0f), reach, hit, PxHitFlag::eDEFAULT, statics_only) &&
+                    hit.hasBlock && hit.block.shape && hit.block.shape->getGeometry().getType() != PxGeometryType::eHEIGHTFIELD) {
+                    ground_side[s] = kSideBelow;
+                    ++stat_terrain_floor;
+                    continue;
+                }
+            }
+            // Through: its lowest point goes just onto the ground (as rescue_fallen does), its motion into it is gone.
+            PxVec3 v = a->getLinearVelocity();
+            const float travel = v.magnitude() * dt;
+            const bool fast = travel > 0.5f * wb.getDimensions().minElement();
+            const bool held = hold && !fast;
+            if (terrain_detail_logged < 40) {
+                ++terrain_detail_logged;
+                const PxVec3 d = wb.getDimensions();
+                const bool before = terrain_caught_step[s] != kNeverCaught;
+                logf("terrain guard catch: slot %u %s, %.0f kg, size %.2f x %.2f x %.2f m, middle %.2f m under the ground "
+                     "(top %.2f m over it), speed %.2f m/s (down %.2f), origin %.2f m off its middle, at (%.1f, %.1f, %.1f)%s%s",
+                     s, chunk[s] ? "chunk" : "piece", double(a->getMass()), double(d.x), double(d.y), double(d.z),
+                     double(ground - mid.y), double(wb.maximum.y - ground), double(v.magnitude()), double(-v.y),
+                     double((mid - t.p).magnitude()), double(mid.x), double(mid.y), double(mid.z),
+                     before ? ", caught before" : "", hold ? (held ? "; held there" : "; put back on top") : "");
+            }
+            const uint32_t again_steps = uint32_t(kTerrainAgainS / std::max(dt, 1e-3f));
+            const bool again = terrain_caught_step[s] != kNeverCaught && step_index - terrain_caught_step[s] <= again_steps;
+            // What pressed it under, for a first catch (the same piece again is the same story).
+            if (!again) tell_sinking(s, a, mid, ground);
+            if (held) {
+                // 1 cm over the line: caught again only if it goes on sinking, not by rounding.
+                a->setGlobalPose(PxTransform(t.p + PxVec3(0.0f, ground - kTerrainCrossMargin + 0.01f - mid.y, 0.0f), t.q));
+                a->setAngularVelocity(PxVec3(0.0f));
+                ++stat_terrain_held;
+                if (again && !freeze_pending[s]) {
+                    freeze_pending[s] = 1;  // frozen with the next changes, where it is held
+                    freeze_list.push_back(s);
+                    ++stat_terrain_held_frozen;
+                }
+            } else {
+                a->setGlobalPose(PxTransform(t.p + PxVec3(0.0f, ground + 0.02f - wb.minimum.y, 0.0f), t.q));
+            }
+            if (v.y < 0.0f) v.y = 0.0f;
+            a->setLinearVelocity(v);
+            ++stat_terrain_caught;
+            if (fast) ++stat_terrain_fast;
+            if (near_edge) ++stat_terrain_edge;
+            if (again) ++stat_terrain_again;
+            terrain_caught_step[s] = step_index;
+        }
+    }
+    // OpenRFG (VOM): what is at a piece that has just gone under the ground (its middle more than kTerrainCrossMargin
+    // under it, over it the last time it was looked at): what it overlaps, how deep, and which way that pushes it out.
+    // Every terrain guard catch in the user's sessions and in replays was a slow sink (2026-12-18: mostly under 2 m/s,
+    // none moving half its size in a step), so something presses pieces into the ground: frozen pieces and pushers are
+    // kinematic, as heavy as the ground, and a heavy piece on a light chunk may be more than the solver holds. Every
+    // one goes into the stats by what pushes it down the most; the first kSinkDetailLogs are told one by one.
+    static constexpr uint32_t kSinkDetailLogs = 60;
+    enum SinkBy { kSinkStatic, kSinkFrozen, kSinkAwake, kSinkChunk, kSinkPusher, kSinkNothing, kSinkKinds };
+    uint32_t sink_detail_logged = 0;
+    uint32_t stat_sink = 0, stat_sink_fast = 0, stat_sink_by[kSinkKinds] = {};
+    void tell_sinking(uint32_t s, PxRigidDynamic* a, const PxVec3& mid, float ground) {
+        HOST_ZONE("host.sinking");
+        const PxTransform t = a->getGlobalPose();
+        const PxBounds3 wb = a->getWorldBounds(1.0f);
+        const PxVec3 v = a->getLinearVelocity();
+        const bool fast = v.magnitude() * dt > 0.5f * wb.getDimensions().minElement();
+        std::vector<PxShape*> own(a->getNbShapes());
+        if (own.empty()) return;
+        a->getShapes(own.data(), PxU32(own.size()));
+        std::vector<PxTransform> own_pose(own.size());
+        std::vector<PxBounds3> own_bounds(own.size());
+        for (size_t i = 0; i < own.size(); ++i) {
+            own_pose[i] = t * own[i]->getLocalPose();
+            own_bounds[i] = PxShapeExt::getWorldBounds(*own[i], *a, 1.0f);
+        }
+        // By kind: the one pushing it down the most (its depth times the downward part of the way out), or, none
+        // pushing down, the deepest.
+        struct Near {
+            uint32_t count = 0, slot = 0xFFFFFFFFu;
+            float down = 0.0f, depth = 0.0f, out_y = 0.0f, mass = 0.0f;
+            bool above = false;
+        };
+        Near found[kSinkKinds];
+        auto note = [&](int kind, float depth, const PxVec3& out, uint32_t slot, float mass, bool above) {
+            Near& n = found[kind];
+            ++n.count;
+            const float down = depth * std::max(0.0f, -out.y);
+            if (down > n.down || (n.down <= 0.0f && down <= 0.0f && depth > n.depth)) {
+                n.down = down;
+                n.depth = depth;
+                n.out_y = out.y;
+                n.slot = slot;
+                n.mass = mass;
+                n.above = above;
+            }
+        };
+        // The static world through the scene's queries, the ground (height fields) apart.
+        float into_ground = 0.0f;
+        PxOverlapHit hits[64];
+        for (size_t i = 0; i < own.size(); ++i) {
+            PxShape* mine = own[i];
+            const PxTransform& mp = own_pose[i];
+            PxOverlapBuffer buf(hits, 64);
+            scene->overlap(mine->getGeometry(), mp, buf, PxQueryFilterData(PxQueryFlag::eSTATIC | PxQueryFlag::eNO_BLOCK));
+            for (PxU32 h = 0; h < buf.getNbTouches(); ++h) {
+                const PxOverlapHit& o = buf.getTouch(h);
+                PxVec3 out;
+                PxF32 depth = 0.0f;
+                if (!PxGeometryQuery::computePenetration(out, depth, mine->getGeometry(), mp, o.shape->getGeometry(),
+                                                         PxShapeExt::getGlobalPose(*o.shape, *o.actor)))
+                    continue;
+                if (o.shape->getGeometry().getType() == PxGeometryType::eHEIGHTFIELD)
+                    into_ground = std::max(into_ground, float(depth));
+                else
+                    note(kSinkStatic, depth, out, 0xFFFFFFFFu, 0.0f,
+                         PxShapeExt::getWorldBounds(*o.shape, *o.actor, 1.0f).getCenter().y > mid.y);
+            }
+        }
+        // The bodies (not in the scene's queries): every live one near enough, by the reach of its shapes.
+        PxShape* other[256];
+        for (uint32_t f = 0; f < slots_used; ++f) {
+            PxRigidDynamic* o = bodies[f].actor;
+            if (f == s || !o || !o->getScene()) continue;
+            const PxTransform op = o->getGlobalPose();
+            if ((op.p - t.p).magnitude() > body_radius[s] + body_radius[f] + 0.05f) continue;
+            const PxBounds3 ob = o->getWorldBounds(1.0f);
+            if (!ob.intersects(wb)) continue;
+            float deepest = 0.0f;
+            PxVec3 deepest_out(0.0f);
+            const PxU32 n_o = o->getShapes(other, 256);
+            for (PxU32 j = 0; j < n_o; ++j) {
+                const PxBounds3 jb = PxShapeExt::getWorldBounds(*other[j], *o, 1.0f);
+                if (!jb.intersects(wb)) continue;
+                const PxTransform jp = op * other[j]->getLocalPose();
+                for (size_t i = 0; i < own.size(); ++i) {
+                    if (!own_bounds[i].intersects(jb)) continue;
+                    PxVec3 out;
+                    PxF32 depth = 0.0f;
+                    if (PxGeometryQuery::computePenetration(out, depth, own[i]->getGeometry(), own_pose[i],
+                                                            other[j]->getGeometry(), jp) &&
+                        depth > deepest) {
+                        deepest = depth;
+                        deepest_out = out;
+                    }
+                }
+            }
+            if (deepest <= 0.0f) continue;
+            const int kind = pusher[f] || user_kinematic[f] ? kSinkPusher
+                             : frozen[f]                    ? kSinkFrozen
+                             : chunk[f]                     ? kSinkChunk
+                                                            : kSinkAwake;
+            note(kind, deepest, deepest_out, f, o->getMass(), ob.getCenter().y > mid.y);
+        }
+        int by = kSinkNothing;
+        for (int k = 0; k < kSinkNothing; ++k)
+            if (found[k].down > 0.0f && (by == kSinkNothing || found[k].down > found[by].down)) by = k;
+        ++stat_sink;
+        stat_sink_fast += fast ? 1 : 0;
+        ++stat_sink_by[by];
+        if (sink_detail_logged >= kSinkDetailLogs) return;
+        ++sink_detail_logged;
+        static const char* const kKindNames[kSinkKinds] = {"the static world", "frozen pieces", "awake pieces",
+                                                           "loose chunks", "pushers", "nothing"};
+        char what[768] = "";
+        int at = 0;
+        for (int k = 0; k < kSinkNothing; ++k) {
+            const Near& n = found[k];
+            if (!n.count || at >= int(sizeof(what)) - 160) continue;
+            const char* way = n.out_y < -0.5f ? "down" : n.out_y > 0.5f ? "up" : "sideways";
+            if (k == kSinkStatic)
+                at += snprintf(what + at, sizeof(what) - at, "; %s %u, deepest %.0f cm, out %s (it lies %s)", kKindNames[k],
+                               n.count, double(n.depth) * 100.0, way, n.above ? "above" : "below");
+            else
+                at += snprintf(what + at, sizeof(what) - at, "; %s %u, deepest %.0f cm, out %s (slot %u, %.0f kg, %s)",
+                               kKindNames[k], n.count, double(n.depth) * 100.0, way, n.slot, double(n.mass),
+                               n.above ? "above" : "below");
+        }
+        const PxVec3 d = wb.getDimensions();
+        logf("piece going under the ground: slot %u %s, %.0f kg, size %.2f x %.2f x %.2f m, middle %.2f m under the ground "
+             "(top %.2f m over it), %.2f m/s (down %.2f)%s, at (%.1f, %.1f, %.1f), %u steps old, awake %u; %.0f cm into the "
+             "ground; pressed down most by %s%s",
+             s, chunk[s] ? "chunk" : "piece", double(a->getMass()), double(d.x), double(d.y), double(d.z),
+             double(ground - mid.y), double(wb.maximum.y - ground), double(v.magnitude()), double(-v.y),
+             fast ? ", fast" : "", double(mid.x), double(mid.y), double(mid.z), step_index - born_step[s],
+             step_index - awake_since[s], double(into_ground) * 100.0, kKindNames[by], what);
+    }
+
     uint32_t stat_rescued = 0;
+    // OpenRFG64: a piece put back that falls through again within kRescueAgainS is frozen where it was put back. Where
+    // the ground does not hold it (the static world there not in the host yet, a hole the ray does not see), it fell,
+    // was put back and fell again for good: the user saw rubble hop on the ground like a dropped item, and the log had
+    // 1-2 pieces awake for minutes, their speed cycling 0.9 to 5.9 m/s, with 3-4 put back every 5 s. A thaw (a pusher,
+    // a blast) lets it fall again if the ground has come by then.
+    static constexpr float kRescueAgainS = 5.0f;
+    static constexpr uint32_t kNeverRescued = 0xFFFFFFFFu;
+    std::vector<uint32_t> rescued_step;  // by slot: the step it was last put back (kNeverRescued: never)
+    uint32_t stat_rescued_frozen = 0;
     void rescue_fallen() {
         if (step_index % 6) return;
         HOST_ZONE("host.rescue");
@@ -2329,17 +2765,92 @@ struct Host {
             // A chunk's origin is its building's, tens of metres off: its middle tells, and goes to just above the
             // ground. By its origin and its reach from there, it went back up 100 m, for good if it fell through again.
             const PxVec3 from = chunk[s] ? t.transform(pusher_mid[s]) : t.p;
-            const float clearance = chunk[s] ? pusher_half[s] : body_radius[s];
             PxRaycastBuffer hit;
             if (!scene->raycast(from, PxVec3(0.0f, 1.0f, 0.0f), 500.0f, hit,
                                 PxHitFlag::eDEFAULT | PxHitFlag::eMESH_BOTH_SIDES, statics_only) ||
                 !hit.hasBlock || !hit.block.shape ||
                 hit.block.shape->getGeometry().getType() != PxGeometryType::eHEIGHTFIELD)
                 continue;
-            a->setGlobalPose(PxTransform(t.p + PxVec3(0.0f, hit.block.position.y + clearance + 0.05f - from.y, 0.0f), t.q));
+            // OpenRFG64: its lowest point goes just onto the ground. By its bounding sphere's radius (and a chunk's
+            // half size) a flat or long piece went up well over the ground: it dropped from there (the "hop"), and
+            // once frozen on its second rescue it hung in the air where it had been put.
+            const PxBounds3 wb = a->getWorldBounds(1.0f);
+            a->setGlobalPose(PxTransform(t.p + PxVec3(0.0f, hit.block.position.y + 0.02f - wb.minimum.y, 0.0f), t.q));
             a->setLinearVelocity(PxVec3(0.0f));
             a->setAngularVelocity(PxVec3(0.0f));
             ++stat_rescued;
+            const uint32_t again_steps = uint32_t(kRescueAgainS / std::max(dt, 1e-3f));
+            if (rescued_step[s] != kNeverRescued && step_index - rescued_step[s] <= again_steps && !freeze_pending[s]) {
+                freeze_pending[s] = 1;  // frozen with the next changes (the freeze pass, at rest by then)
+                freeze_list.push_back(s);
+                ++stat_rescued_frozen;
+            }
+            rescued_step[s] = step_index;
+        }
+    }
+    // OpenRFG (VOM), PhysXRescueDepthM above 0: in place of rescue_fallen (the terrain guard holds what is pressed into
+    // the ground, guard_terrain(hold)), a piece still under the ground goes back only once it is lost, its middle that
+    // deep under the ground straight above or below it: one under it from the start, or through it some other way.
+    // Near the ground both put pieces back where something had pushed them under, and they went down again, every
+    // 0.4 s for minutes (the user saw chunks fall and rise for ever). Under the ground a piece is out of sight. Lost, it
+    // goes onto whatever is at its place: a box of its bounds swept down onto the static world from high over the
+    // ground, so onto what pressed it down rather than under it again. The pieces are not in the scene's queries: one it
+    // lands in moves apart from it.
+    static constexpr float kRescueFromM = 150.0f;  // the box starts this far over the ground there
+    uint32_t rescue_logged = 0;                    // the first rescues are told one by one
+    // A piece put back again within this is frozen there: the fall back down to rescue_depth, and kRescueAgainS more.
+    float rescue_again_s() const {
+        return rescue_depth > 0.0f ? kRescueAgainS + std::sqrt(2.0f * rescue_depth / 9.81f) : kRescueAgainS;
+    }
+    void rescue_lost() {
+        if (step_index % 6 || terrains.empty()) return;
+        HOST_ZONE("host.rescue");
+        for (Terrain& t : terrains)
+            if (!t.checked) check_terrain(t);
+        const PxQueryFilterData statics_only(PxQueryFlag::eSTATIC);
+        const uint32_t again_steps = uint32_t(rescue_again_s() / std::max(dt, 1e-3f));
+        for (uint32_t s : awake_slots) {
+            if (user_kinematic[s] || frozen[s] || !bodies[s].actor) continue;
+            PxRigidDynamic* a = bodies[s].actor;
+            const PxTransform t = a->getGlobalPose();
+            const PxVec3 mid = t.transform(body_mid[s]);
+            float ground = 0.0f;
+            bool near_edge = false;
+            if (!ground_height(mid, ground, near_edge, &terrain_hint[s]) || mid.y > ground - rescue_depth) continue;
+            const PxBounds3 wb = a->getWorldBounds(1.0f);
+            const PxVec3 half = wb.getExtents().maximum(PxVec3(0.01f));
+            const PxVec3 c = wb.getCenter();
+            const float from_y = ground + kRescueFromM + half.y;
+            float floor_y = ground;  // where its bottom goes when the sweep finds nothing or starts in something
+            bool swept = false;
+            PxSweepBuffer hit;
+            if (scene->sweep(PxBoxGeometry(half), PxTransform(PxVec3(c.x, from_y, c.z)), PxVec3(0.0f, -1.0f, 0.0f),
+                             kRescueFromM + 1.0f, hit, PxHitFlag::eDEFAULT, statics_only) &&
+                hit.hasBlock && !hit.block.hadInitialOverlap()) {
+                floor_y = from_y - hit.block.distance - half.y;
+                swept = true;
+            }
+            const bool again = rescued_step[s] != kNeverRescued;
+            if (rescue_logged < 20) {
+                ++rescue_logged;
+                const PxVec3 d = wb.getDimensions();
+                logf("lost piece put back: slot %u %s, %.0f kg, size %.2f x %.2f x %.2f m, middle %.0f m under the ground, "
+                     "falling at %.1f m/s, at (%.1f, %.1f); onto %s, %.2f m over the ground%s",
+                     s, chunk[s] ? "chunk" : "piece", double(a->getMass()), double(d.x), double(d.y), double(d.z),
+                     double(ground - mid.y), double(-a->getLinearVelocity().y), double(mid.x), double(mid.z),
+                     swept ? "what is there from above" : "the ground (nothing found from above)", double(floor_y - ground),
+                     again ? ", put back before" : "");
+            }
+            a->setGlobalPose(PxTransform(t.p + PxVec3(0.0f, floor_y + 0.02f - wb.minimum.y, 0.0f), t.q));
+            a->setLinearVelocity(PxVec3(0.0f));
+            a->setAngularVelocity(PxVec3(0.0f));
+            ++stat_rescued;
+            if (again && step_index - rescued_step[s] <= again_steps && !freeze_pending[s]) {
+                freeze_pending[s] = 1;  // frozen with the next changes, where it was put back
+                freeze_list.push_back(s);
+                ++stat_rescued_frozen;
+            }
+            rescued_step[s] = step_index;
         }
     }
 
@@ -2501,6 +3012,12 @@ struct Host {
                 break;
             }
             case ipc::Cmd::TestCrash:
+                // In the game's process the process is the game's: the core ends as a failed one would.
+                if (in_process) {
+                    logf("TestCrash: the core ends as a failed one would");
+                    test_failed = true;
+                    break;
+                }
                 logf("TestCrash: ending the host process abruptly");
                 TerminateProcess(GetCurrentProcess(), 3);
                 break;
@@ -2703,7 +3220,13 @@ struct Host {
         }
         run_cascade();
         run_pushers();
-        rescue_fallen();
+        if (rescue_depth > 0.0f) {
+            rescue_lost();
+            guard_terrain(true);
+        } else {
+            rescue_fallen();
+            guard_terrain(false);
+        }
         while (!gentle.empty() && step_index >= gentle.front().second) {  // the usual speed again
             const auto [g, ends] = gentle.front();
             gentle.pop_front();
@@ -2821,6 +3344,8 @@ struct Host {
              uint32_t(awake_slots.size()), frozen_count, stat_frozen, stat_frozen_still, stat_thawed, stat_unsupported,
              stat_unsupported_bodies, stat_cascade, stat_cascade_moved, stat_cascade_looked, stat_cascade_late, pusher_slots.size(), stat_pushed_awake, stat_impulses, stat_commands,
              stat_cmd_latency_n ? stat_cmd_latency_ms / stat_cmd_latency_n : 0.0);
+        if (stat_stretched) logf("  %u steps ran late and covered more time (up to %.0fx)", stat_stretched, double(kMaxStretch));
+        stat_stretched = 0;
         if (stat_wakes_waited || stat_hurried_steps)
             logf("  wakes waited in %u steps (%zu moved pieces and %zu removals still to tell now); pieces hurried to freeze in %u", stat_wakes_waited,
                  resting_on_later.size(), unsupported_later.size(), stat_hurried_steps);
@@ -2886,8 +3411,29 @@ struct Host {
         if (stat_hull_thickened || stat_hull_boxes || stat_no_shape || stat_inertia_fixed || stat_born_frozen ||
             stat_rescued)
             logf("  hulls thickened to 4 mm %u, boxes for hulls that did not cook %u; bodies without a shape %u, with "
-                 "their inertia replaced %u, made frozen (at rest in Havok) %u; pieces put back on the ground %u",
-                 stat_hull_thickened, stat_hull_boxes, stat_no_shape, stat_inertia_fixed, stat_born_frozen, stat_rescued);
+                 "their inertia replaced %u, made frozen (at rest in Havok) %u; pieces put back on the ground %u (%u "
+                 "of them frozen there, put back again within %.0f s)",
+                 stat_hull_thickened, stat_hull_boxes, stat_no_shape, stat_inertia_fixed, stat_born_frozen, stat_rescued,
+                 stat_rescued_frozen, double(rescue_again_s()));
+        if (stat_terrain_caught || stat_terrain_floor)
+            logf("  terrain guard: %u pieces caught under the ground and put back (%u moving more than half their size "
+                 "in a step, %u within %.0f m of a height field's edge, %u caught again within %.0f s); %u left on a floor "
+                 "under the ground; %zu height fields", stat_terrain_caught, stat_terrain_fast, stat_terrain_edge,
+                 double(kTerrainEdgeReach), stat_terrain_again, double(kTerrainAgainS), stat_terrain_floor, terrains.size());
+        if (stat_terrain_held)
+            logf("  terrain guard: of them held where they were pressed in %u (%u of them frozen there, pressed in again "
+                 "within %.0f s), the rest put back on top",
+                 stat_terrain_held, stat_terrain_held_frozen, double(kTerrainAgainS));
+        stat_terrain_caught = stat_terrain_fast = stat_terrain_edge = stat_terrain_again = stat_terrain_floor = 0;
+        stat_terrain_held = stat_terrain_held_frozen = 0;
+        if (stat_sink)
+            logf("  pieces going under the ground: %u (%u moving more than half their size in a step); pressed down most by "
+                 "the static world %u, frozen pieces %u, awake pieces %u, loose chunks %u, pushers %u; by nothing found %u",
+                 stat_sink, stat_sink_fast, stat_sink_by[kSinkStatic], stat_sink_by[kSinkFrozen], stat_sink_by[kSinkAwake],
+                 stat_sink_by[kSinkChunk], stat_sink_by[kSinkPusher], stat_sink_by[kSinkNothing]);
+        stat_sink = stat_sink_fast = 0;
+        for (uint32_t& n : stat_sink_by) n = 0;
+        stat_rescued_frozen = 0;
         stat_hull_thickened = stat_hull_boxes = stat_no_shape = stat_inertia_fixed = stat_born_frozen = 0;
         stat_rescued = 0;
         // The pushers that woke the most pieces in this window.
@@ -2911,38 +3457,57 @@ std::wstring arg_value(int argc, wchar_t** argv, const wchar_t* name) {
     return {};
 }
 
-}  // namespace
-
-int wmain(int argc, wchar_t** argv) {
+// The host's loop: in its own process (wmain) or, in a 64-bit game with PhysXInProcess, on a thread of the game
+// (rfgphysx_core.dll, rfgphysx_core_main). In the game's process the host leaves the process to the game: no crash
+// filter or symbol handler of its own, no watch on the game's process (the game asks it to quit), and it returns
+// instead of ending the process.
+int run_host(const std::wstring& map_name, const std::wstring& log_path, const std::wstring& csv_path, bool in_process) {
     QueryPerformanceFrequency(&g_freq);
     QueryPerformanceCounter(&g_t0);
-    const std::wstring map_name = arg_value(argc, argv, L"--map");
-    const std::wstring log_path = arg_value(argc, argv, L"--log");
-    const std::wstring csv_path = arg_value(argc, argv, L"--steps-csv");
+    g_host_stop.store(false);
+    // In the game's process the core may start again (g_runs): its log goes on, and PhysX's error counts start again.
+    static int g_runs = 0;
+    const bool again = g_runs++ > 0;
+    g_errors.reported = 0;
+    g_errors.warned = 0;
+    g_errors.unlogged = 0;
+    g_errors.aborted = false;
     // Shared reads: the logs can be followed while the host runs.
-    if (!log_path.empty()) g_log = _wfsopen(log_path.c_str(), L"w", _SH_DENYNO);
+    if (!log_path.empty()) g_log = _wfsopen(log_path.c_str(), again ? L"a" : L"w", _SH_DENYNO);
     g_log_dir = log_path.substr(0, log_path.find_last_of(L'\\'));
-    logf("rfgphysx_host starting, mapping '%ls'", map_name.c_str());
+    logf("rfgphysx_host starting, mapping '%ls'%s%s", map_name.c_str(), in_process ? " (in the game's process)" : "",
+         again ? ", again" : "");
 
+    const auto close_log = [] {
+        if (g_log) fclose(g_log);
+        g_log = nullptr;
+    };
     Host host;
     if (map_name.empty() || !host.sh.open(map_name.c_str())) {
         logf("cannot open the shared memory (error %lu)", GetLastError());
+        close_log();
         return 2;
     }
     ipc::Control* ctl = host.sh.control;
     ctl->host_pid.store(GetCurrentProcessId(), std::memory_order_relaxed);
-    HANDLE game = OpenProcess(SYNCHRONIZE, FALSE, ctl->game_pid);
-    if (!game) {
-        host.fail("cannot open the game process");
-        return 2;
+    HANDLE game = nullptr;
+    if (!in_process) {
+        game = OpenProcess(SYNCHRONIZE, FALSE, ctl->game_pid);
+        if (!game) {
+            host.fail("cannot open the game process");
+            return 2;
+        }
     }
     host.max_bodies = ctl->max_bodies;
-    host.dt = ctl->step_hz > 0 ? 1.0f / ctl->step_hz : 1.0f / 60.0f;
+    host.in_process = in_process;
+    host.base_dt = host.dt = ctl->step_hz > 0 ? 1.0f / ctl->step_hz : 1.0f / 60.0f;
     host.ensure_slots(4096);  // OpenRFG64: the player's capsule and the vehicles' proxies; they grow from there
     host.change_every = std::max(ctl->change_every, 1u);
     host.rest_strength = std::max(ctl->chunk_rest_strength, 1.0f);
     host.crush_at_contact = ctl->chunk_crush_at_contact != 0;
     host.chunk_wake_ahead = ctl->chunk_wake_ahead != 0;
+    host.late_steps = ctl->late_steps != 0;
+    host.rescue_depth = float(std::min(ctl->rescue_depth_m, 100000u));
     host.pose_block_used.assign((host.max_bodies >> Host::kPoseBlockShift) + 1, 0);
     host.sh.back = 0;
     if (!csv_path.empty() && (host.steps_csv = _wfsopen(csv_path.c_str(), L"w", _SH_DENYNO)) != nullptr)
@@ -2951,7 +3516,11 @@ int wmain(int argc, wchar_t** argv) {
     // Normal priority: at above-normal the host's threads took cores from the game's own (the multithreaded Havok
     // step slowed by 1.0-1.4 ms in heavy frames with 20,000 awake test bodies, 06 §13), and a step that starts a
     // little late costs nothing in an asynchronous world.
-    if (!host.init_physx(ctl->backend)) return 2;
+    if (!host.init_physx(ctl->backend)) {
+        host.release_physx();  // what it made before it failed: a later start in the game's process needs it gone
+        close_log();
+        return 2;
+    }
     ctl->host_gpu.store(host.gpu ? 1u : 0u, std::memory_order_relaxed);
     host.sh.message(host.gpu ? "GPU PhysX ready" : "CPU PhysX ready");
     ctl->host_state.store(uint32_t(ipc::HostState::Ready), std::memory_order_release);
@@ -2960,37 +3529,45 @@ int wmain(int argc, wchar_t** argv) {
     // The heartbeat says the process lives; it comes from a thread of its own, since cooking one large static (the
     // open world's meshes and height fields) can keep the main loop busy for seconds. The game judges progress by
     // the steps (snapshots) separately.
-    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main_thread, 0, FALSE,
-                    DUPLICATE_SAME_ACCESS);
-    SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
-    SymInitialize(GetCurrentProcess(), nullptr, TRUE);
-    SetUnhandledExceptionFilter(&log_crash);
+    if (!in_process) {
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main_thread, 0, FALSE,
+                        DUPLICATE_SAME_ACCESS);
+        SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
+        SymInitialize(GetCurrentProcess(), nullptr, TRUE);
+        SetUnhandledExceptionFilter(&log_crash);
+    }
     g_last_progress_qpc.store(qpc());
-    std::thread([ctl] {
+    std::thread heartbeat([ctl, in_process] {
         bool told = false;
-        for (;;) {
+        while (!g_host_stop.load()) {
             ctl->host_heartbeat.fetch_add(1, std::memory_order_relaxed);
             Sleep(100);
             const double stuck = double(qpc() - g_last_progress_qpc.load()) * 1000.0 / double(g_freq.QuadPart);
             if (stuck > 15000.0 && !told) {
                 told = true;
-                log_main_stack(stuck);
+                // The stack walk needs the symbol handler, which only the host process has.
+                if (in_process)
+                    logf("main loop stuck: no step finished for %.0f s", stuck / 1000.0);
+                else
+                    log_main_stack(stuck);
             } else if (stuck < 1000.0) {
                 told = false;
             }
         }
-    }).detach();
+    });
 
     HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     const double period_ms = 1000.0 / (ctl->step_hz > 0 ? ctl->step_hz : 60.0);
     double next_step = now_ms();
+    double last_step = -1.0;  // when the previous step began
     double next_stats = now_ms() + 5000.0;
     double next_vram = now_ms();  // OpenRFG64: the GPU's memory for the game (its slots grow while there is room)
     const char* reason = "quit requested";
+    int exit_code = 0;
     for (;;) {
         ctl->host_heartbeat.fetch_add(1, std::memory_order_relaxed);
         if (ctl->quit.load(std::memory_order_acquire)) break;
-        if (WaitForSingleObject(game, 0) == WAIT_OBJECT_0) {
+        if (game && WaitForSingleObject(game, 0) == WAIT_OBJECT_0) {
             reason = "the game process is gone";
             break;
         }
@@ -2998,17 +3575,38 @@ int wmain(int argc, wchar_t** argv) {
         if (t >= next_step) {
             if (!host.drain()) {
                 host.fail("command ring corrupt");
-                return 2;
+                reason = "command ring corrupt";
+                exit_code = 2;
+                break;
             }
+            if (host.test_failed) {
+                host.fail("TestCrash");
+                reason = "TestCrash";
+                exit_code = 3;
+                break;
+            }
+            // OpenRFG64: a step that starts late covers the real time since the previous one (at most kMaxStretch steps'
+            // worth), so heavy destruction plays at full speed, a little less precisely, instead of in slow motion (a 43 ms
+            // step at 45 Hz was half speed). A step only slightly late keeps the fixed time: TGS likes a steady dt.
+            const double since = last_step >= 0.0 ? t - last_step : period_ms;
+            last_step = t;
+            const double stretch = host.late_steps && since > period_ms * 1.25 ? std::min(since / period_ms, double(Host::kMaxStretch)) : 1.0;
+            host.dt = float(double(host.base_dt) * stretch);
+            host.stat_stretched += stretch > 1.0;
             host.step();
             if (host.gpu_failed()) {
                 host.log_stats();
                 host.fail("the GPU failed: PhysX's scene cannot go on");
-                return 3;
+                reason = "the GPU failed";
+                exit_code = 3;
+                break;
             }
 #if RFGPHYS_HOST_ZONES
             g_zones.end_step(now_ms() - t);
 #endif
+            // a stretched step paid for the time up to its start: the next is due a period after it (else the steps that
+            // follow, cheap again, would catch up the schedule and simulate that time twice: a lurch as the load ends)
+            if (stretch > 1.0) next_step = t;
             next_step += period_ms;
             if (now_ms() - next_step > 3 * period_ms) next_step = now_ms();  // fell behind: no catch-up burst
         } else {
@@ -3034,13 +3632,59 @@ int wmain(int argc, wchar_t** argv) {
             next_stats += 5000.0;
         }
     }
-    host.log_stats();
+    if (exit_code == 0) {
+        host.log_stats();
+        ctl->host_state.store(uint32_t(ipc::HostState::Exited), std::memory_order_release);
+    }
     logf("exiting: %s", reason);
-    ctl->host_state.store(uint32_t(ipc::HostState::Exited), std::memory_order_release);
+    g_host_stop.store(true);
     if (host.steps_csv) fclose(host.steps_csv);
-    if (g_log) fclose(g_log);
-    // The process exits without tearing PhysX down: the OS frees everything at once, and a CUDA context release can
-    // take long enough to matter when the game is closing.
-    TerminateProcess(GetCurrentProcess(), 0);
-    return 0;
+    host.steps_csv = nullptr;
+    if (!in_process) {
+        // The process exits without tearing PhysX down: the OS frees everything at once, and a CUDA context release
+        // can take long enough to matter when the game is closing.
+        close_log();
+        heartbeat.detach();
+        TerminateProcess(GetCurrentProcess(), UINT(exit_code));
+        return exit_code;
+    }
+    // In the game's process the thread ends here. The game closing (quit 1) leaves PhysX to the process's end, as the
+    // host process does: a CUDA context release while the process exits gains nothing and can take long.
+    if (ctl->quit.load(std::memory_order_acquire) == 1) {
+        heartbeat.join();
+        close_log();
+        return exit_code;
+    }
+    // Otherwise the core may start again: PhysX and the CUDA context are released (their memory goes back to the
+    // game), then the heartbeat thread is joined.
+    const double t_release = now_ms();
+    host.release_physx();
+    heartbeat.join();
+    logf("the core's thread ends (%.0f ms to release PhysX)", now_ms() - t_release);
+    close_log();
+    return exit_code;
 }
+
+}  // namespace
+
+#if defined(RFGPHYSX_CORE_DLL)
+// rfgphysx_core.dll: the host's loop on the calling thread, in the game's process (rfgphys's bridge, PhysXInProcess).
+// PhysX finds its GPU module by name, and a module already loaded wins: it is loaded first from this DLL's folder.
+extern "C" __declspec(dllexport) int __cdecl rfgphysx_core_main(const wchar_t* map, const wchar_t* log, const wchar_t* steps_csv) {
+    HMODULE self = nullptr;
+    wchar_t path[MAX_PATH] = {};
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&rfgphysx_core_main), &self) &&
+        GetModuleFileNameW(self, path, MAX_PATH)) {
+        std::wstring gpu(path);
+        gpu = gpu.substr(0, gpu.find_last_of(L'\\')) + L"\\PhysXGpu_64.dll";
+        LoadLibraryW(gpu.c_str());  // missing or failing: PhysX runs on the CPU
+    }
+    return run_host(map ? map : L"", log ? log : L"", steps_csv ? steps_csv : L"", true);
+}
+#else
+int wmain(int argc, wchar_t** argv) {
+    return run_host(arg_value(argc, argv, L"--map"), arg_value(argc, argv, L"--log"), arg_value(argc, argv, L"--steps-csv"),
+                    false);
+}
+#endif

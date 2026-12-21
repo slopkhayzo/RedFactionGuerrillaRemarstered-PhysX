@@ -4,6 +4,7 @@
 #include <intrin.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -11,6 +12,7 @@
 #include "core/config.h"
 #include "core/log.h"
 #include "core/session.h"
+#include "game/layout.h"
 #include "game/rfg.h"
 #include "harness/screenshot.h"
 #include "hooks/hooks.h"
@@ -24,8 +26,11 @@ constexpr int kGameplay = 1;  // GS_GAMEPLAY
 // rfg_camera: real_fov; render_pos and render_orient, the view drawn (camera_do_frame_post copies real_pos and
 // real_orient there each frame, game_render_setup_frame hands them and real_fov to the render camera); and whether
 // the culling frustum of the game's own visibility tests (made from those three when first needed) is up to date.
-constexpr uint32_t kCamRealFov = 0xBC, kCamRenderPos = 0x10C, kCamRenderOrient = 0x118, kCamCullingValid = 0x808;
-// cached_input_state (0x444 bytes): controller buttons and sticks, mouse movement x/y, wheel, buttons[5], keys[256].
+// rfg.exe's offsets, or OpenRFG64's from its PDB (optional layouts: game/layout.inc).
+const uint32_t &kCamRealFov = layout::camera_real_fov, &kCamRenderPos = layout::camera_render_pos,
+               &kCamRenderOrient = layout::camera_render_orient, &kCamCullingValid = layout::camera_culling_valid;
+// cached_input_state (0x444 bytes, OpenRFG64's the same: it holds no pointers): controller buttons and sticks, mouse
+// movement x/y, wheel, buttons[5], keys[256].
 constexpr uint32_t kInputSize = 0x444;
 constexpr uint32_t kInControllerButtons = 0x8, kInControllerAnalogEnd = 0x324;
 constexpr uint32_t kInMouseMoveX = 0x330, kInMouseMoveY = 0x334, kInMouseWheel = 0x338, kInMouseButtons = 0x33C,
@@ -70,8 +75,8 @@ float g_speed = 10.f, g_deg_per_unit = kDegPerMouseUnit;
 bool g_hide_hud = true;
 
 // Sim thread only: input_poll (from controls_poll), game_render_setup_frame (in the sim/render handshake) and the end
-// of the frame.
-bool g_flying = false;
+// of the frame. (g_flying is also read by flying(), from a game's menu.)
+std::atomic<bool> g_flying{false};
 bool g_hud_hidden = false;
 bool g_key_was_down = false;
 bool g_block_until_release = false;  // after flying: the game gets no input until the key is let go
@@ -84,10 +89,29 @@ int64_t g_last_qpc = 0;
 bool g_test = false;
 Controls g_test_controls{0, 0, 0, 0, 0, 0, 1.f, false};
 
+// A game that builds rfgphys in (available(), request(), set_hold()): its menu's request, taken at the end of the next
+// frame (-1 none, 0 end, 1 start), and what says that its own menu has the keyboard and the mouse.
+std::atomic<bool> g_available{false};
+std::atomic<int> g_request{-1};
+std::atomic<bool (*)()> g_held{nullptr};
+
 void(__cdecl* o_input_poll)();
 void(__cdecl* o_render_setup)(void*);
 
 uint8_t* camera() { return static_cast<uint8_t*>(rfg::addr(r::Rfg_camera)); }
+bool held() {
+    bool (*const menu_has_input)() = g_held.load();
+    return menu_has_input && menu_has_input();
+}
+
+// controls_poll's call of input_poll, by its return address: rfg.exe's fixed offset, or OpenRFG64's found in the code
+// (as the record/replay harness finds it). Null when it is not found.
+const void* input_poll_return() {
+    static const void* const ret = rfg::is_openrfg64()
+                                       ? rfg::call_return(r::controls_poll, rfg::size::controls_poll, r::input_poll)
+                                       : rfg::addr(r::controls_poll + kInputPollReturn);
+    return ret;
+}
 template <typename T>
 T& field(uint8_t* p, uint32_t offset) {
     return *reinterpret_cast<T*>(p + offset);
@@ -119,7 +143,8 @@ void turn(Vec& a, Vec& b, float deg) {
 }
 
 void __cdecl d_input_poll() {
-    if ((!g_flying && !g_block_until_release) || _ReturnAddress() != rfg::addr(r::controls_poll + kInputPollReturn)) {
+    // While the game's own menu has the input (held), it gets all of it: the menu keeps the player's input off.
+    if ((!g_flying && !g_block_until_release) || _ReturnAddress() != input_poll_return() || held()) {
         o_input_poll();
         return;
     }
@@ -159,6 +184,10 @@ void fly() {
     float dt = float(session::ticks_to_ms(now - g_last_qpc) / 1000.0);
     g_last_qpc = now;
     dt = dt > 0 ? std::min(dt, kMaxStepS) : 0.f;
+    if (held()) {  // the game's own menu has the keyboard and the mouse: the view stays where it is
+        g_mouse_x = g_mouse_y = g_wheel = 0;
+        return;
+    }
 
     const Controls c = g_test ? g_test_controls : keyboard();
     View& v = g_view;
@@ -228,7 +257,7 @@ void start() {
     g_view = v;
     g_mouse_x = g_mouse_y = g_wheel = 0;
     g_last_qpc = session::qpc();
-    if (g_hide_hud) {
+    if (g_hide_hud && r::hud_hide) {
         rfg::fn<void(__cdecl*)(bool)>(r::hud_hide)(true);  // reference-counted, as cutscenes use it
         g_hud_hidden = true;
     }
@@ -254,8 +283,8 @@ void stop(const char* why) {
 // stayed, that afterwards the drawn view is the game camera's again, with the game's field of view, the player
 // unmoved, and (the control, fly_5) that the same mouse movement turns the game camera once the flight is over.
 constexpr double kTestStartS = 15.0;
-constexpr uint32_t kCamRealPos = 0x2C, kCamRealOrient = 0x50;  // rfg_camera
-constexpr uint32_t kObjPos = 0x4;                                // object
+const uint32_t &kCamRealPos = layout::camera_real_pos, &kCamRealOrient = layout::camera_real_orient;  // rfg_camera
+const uint32_t& kObjPos = layout::object_pos;                                                         // object
 constexpr float kTestGameMouse = 300.f;  // per frame: about 36 degrees of the game camera's turn
 int g_test_step = 0;
 int64_t g_test_gameplay_since = 0, g_test_last = 0;
@@ -398,7 +427,12 @@ void on_frame(int game_state) {
         test_frame(gameplay);
         return;
     }
-    const bool key = focused() && down(g_key);
+    const int request = g_request.exchange(-1);
+    if (request == 1 && !g_flying && gameplay)
+        start();
+    else if (request == 0 && g_flying)
+        stop("asked");
+    const bool key = focused() && down(g_key) && !held();
     const bool pressed = key && !g_key_was_down;
     g_key_was_down = key;
     if (!key) g_block_until_release = false;
@@ -418,6 +452,22 @@ bool install(const Config& cfg) {
         LOG("fly camera: not with the record/replay harness");
         return true;
     }
+    // OpenRFG64: the camera's fields are optional layouts (game/layout.inc), and controls_poll's call of input_poll is
+    // found in its code; a build without any of that, or without the functions and globals the fly camera uses, keeps
+    // it off.
+    if (rfg::is_openrfg64()) {
+        if (!layout::camera_real_fov || !layout::camera_render_pos || !layout::camera_render_orient ||
+            !layout::camera_culling_valid) {
+            LOG("fly camera: this build lacks some of the camera's layouts: off");
+            return true;
+        }
+        if (!r::input_poll || !r::controls_poll || !r::game_render_setup_frame || !r::Rfg_camera ||
+            !r::Cached_input_states || !r::Next_cached_input_state || !r::Multiplayer || !input_poll_return()) {
+            LOG("fly camera: this build lacks some of the functions and globals it uses: off");
+            return true;
+        }
+        LOG("fly camera: input_poll's call in controls_poll returns to %p", input_poll_return());
+    }
     g_key = cfg.fly_camera_key;
     g_speed = float(cfg.fly_camera_speed);
     g_deg_per_unit = kDegPerMouseUnit * float(cfg.fly_camera_look_speed) / 100.f;
@@ -428,6 +478,7 @@ bool install(const Config& cfg) {
     if (g_test) ok &= screenshot::install();
     if (!ok) return false;
     session::add_frame_callback(&on_frame);
+    g_available = !g_test;
     if (g_test)
         LOG("fly camera test armed: a scripted flight 15 s into gameplay, screenshots fly_*.png");
     else
@@ -435,5 +486,12 @@ bool install(const Config& cfg) {
             cfg.fly_camera_speed, cfg.fly_camera_look_speed, g_hide_hud ? "HUD hidden while flying" : "HUD kept");
     return true;
 }
+
+bool available() { return g_available; }
+bool flying() { return g_flying; }
+void request(bool on) {
+    if (g_available) g_request = on ? 1 : 0;
+}
+void set_hold(bool (*menu_has_input)()) { g_held = menu_has_input; }
 
 }  // namespace fly_camera

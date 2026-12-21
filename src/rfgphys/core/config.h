@@ -125,6 +125,9 @@ struct Config {
     // instead of twice (research/docs/08 §14). 1: every step.
     int exp_physx_change_every = 3;
     int exp_physx_cpu_threads = 0;      // PhysX's CPU threads in the host; 0: 4 with GPU dynamics, 6 without
+    // 64-bit games: 1 runs the host's loop on a thread of the game (rfgphysx_core.dll), 0 in the host process; -1 (not
+    // set): the game's thread, the host process when the core is missing. The 32-bit game has only the host process.
+    int exp_physx_in_process = -1;
     int exp_physx_max_bodies = 65536;   // body slots (shared memory: 192 bytes per slot); 64-bit: the slots at start
     // OpenRFG64 (64-bit only): the slots grow from PhysXMaxBodies while the GPU has room, up to PhysXSlotsMax;
     // room: every program's graphics memory in use stays under the GPU's total less PhysXVramReserveMB (0: an eighth
@@ -205,6 +208,13 @@ struct Config {
     int exp_physx_chunk_rest_strength = 6;  // times its strength when hit, a part under a load lying still
     bool exp_physx_chunk_crush_at_contact = true;  // what crushing takes comes off where the parts broke, so it can tip the chunk
     bool exp_physx_chunk_wake_ahead = true;        // a chunk wakes only the rubble ahead of it and on it, not all round it
+    bool exp_physx_late_steps = true;              // OpenRFG (VOM): a late step covers the real time since the last (up to 2 steps')
+    // OpenRFG (VOM): 0 pieces under the ground go back onto it near it (the host's terrain guard and its rescue of those
+    // falling fast); N a piece pressed into the ground is held there (frozen if pressed in again), one through it fast
+    // goes back on top, and one N m under it goes back onto what is there from above.
+    // Here 200 when not set (the user's choice; VOM's code keeps 0, gamerscruffy's): near the ground a piece went back
+    // right under what had pushed it down, and fell and rose for ever.
+    int exp_physx_rescue_depth_m = 200;
 
     // Fly camera for screenshots (dev/fly_camera.h; development, off in the release settings).
     bool fly_camera = false;

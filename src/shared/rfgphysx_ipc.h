@@ -91,13 +91,19 @@ struct alignas(64) Control {
 
     // Game -> host.
     std::atomic<uint32_t> game_heartbeat;  // +1 every game frame
-    std::atomic<uint32_t> quit;            // 1: the host exits
+    std::atomic<uint32_t> quit;            // 1: the host exits (the game is closing); 2: it stops, and in the game's
+                                           // process the core releases PhysX first, so that it can start again
     std::atomic<uint32_t> test_flags;      // TestFlags: tests only, 0 in play (a host before them reads nothing here)
     std::atomic<uint32_t> event_tail;      // events read by the game
     float chunk_rest_strength;             // set before the host starts: a chunk's parts under a load lying still, times their strength when hit
     uint32_t chunk_crush_at_contact;       // set before the host starts: what crushing takes comes off where the parts broke; 0: off the whole chunk
     uint32_t chunk_wake_ahead;             // set before the host starts: a chunk wakes only the rubble ahead of it and on it; 0: all round it
-    uint32_t reserved2[9];
+    uint32_t late_steps;                   // OpenRFG (VOM), set before the host starts: 1 a step that starts late covers the real time since
+                                           // the last (up to Host::kMaxStretch steps'), 0 every step the same time (a host before it: 1)
+    uint32_t rescue_depth_m;               // OpenRFG (VOM), set before the host starts: 0 pieces under the ground go back onto it near
+                                           // it (the terrain guard, rescue_fallen); N one pressed in is held there, one N m under
+                                           // it goes back (a host before it: 0)
+    uint32_t reserved2[7];
 
     // Command ring counters: byte positions that only grow (and wrap at 2^32); the ring offset is position & (size-1).
     alignas(64) std::atomic<uint32_t> ring_head;  // written by the game: end of the last complete record

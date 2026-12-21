@@ -232,6 +232,31 @@ turns any of them off. `PhysXChunkCrushAtContact` (1) takes what crushing costs 
 tip and be turned aside (0: off its speed and spin alike); `PhysXChunkRestStrength` (6) is how many times its load a part takes
 when what presses on it is hardly moving; `PhysXChunkWakeAhead` (1) has a moving chunk wake only the rubble ahead of it and on it
 (research/docs/08 §18). `PhysXRate` (60) is the host's steps a second: at 45 heavy moments slow down much less.
+`PhysXLateSteps` (1, gamerscruffy's, from OpenRFG64 VOM): a step that starts more than a quarter of its period late covers the
+real time since the last one, up to two steps' worth, and the schedule starts again from it, so heavy moments keep their speed
+instead of playing in slow motion (back-to-back steps alone cannot catch up when each takes longer than its period); 0 keeps
+every step the same length (VOM's own rfgphys.ini: piles settle and chunks break a little differently with the longer steps).
+The host's log says which, and its 5 s reports count the longer steps.
+In a 64-bit game (OpenRFG64) the host's loop runs on a thread of the game, from `rfgphysx\rfgphysx_core.dll` (the host built
+as a DLL); `PhysXInProcess=0` keeps the host process, and without the DLL the host process starts instead. Beside the path
+tracer, which runs in the game's process there, the host process's steps took 280 ms on average against 10 ms on the game's
+thread, and the debris moved at a fifth of its speed; without the path tracer both keep up. The 32-bit game has only the host
+process, and the path tracer's core runs in a process of its own there too: 89 to 100% with 11,000 pieces.
+`PhysXRescueDepthM` (200; VOM's code keeps 0, gamerscruffy's): what goes under the ground. A PhysX height field holds nothing
+whose middle is under its surface (Havok's ground is solid and pushes it back up), and pieces under a pile were pressed into
+it: by awake pieces (a 450 kg piece on a 1 kg one) 40% of the time, by frozen ones (kinematic) 33%, in four replays with the
+host logging what each one overlapped ("piece going under the ground", the first 60, and "pieces going under the ground:
+... pressed down most by" in the stats). Above 0, the host's terrain guard (gamerscruffy's, every step) holds a piece that
+crossed the ground slowly where it is, its middle just under the surface, with its motion into the ground and its spin gone;
+pressed in again within a second it is frozen there and the pile rests on it ("held where they were pressed in" in the
+stats). One that went through fast (more than half its size in a step) goes back on top. One that still ends up that many
+metres under the ground (under it from the start, or through it some other way) goes back onto what is at its place from
+above: a box of its bounds swept down onto the static world from 150 m over the ground; put back again within the fall time
+plus 5 s, it is frozen there ("lost piece put back", the first 20). At 0 the guard puts every piece back on top as soon as
+its middle crosses the ground, and `rescue_fallen` those falling fast under it: where something had pressed the piece in, it
+went back right under that and down again at the solver's 1.5 m/s, every 0.4 s for minutes (three in four of the guard's
+catches in VOM's sessions were the same piece again within a second). The host's log says which at the start ("pieces
+under the ground: ...").
 `Test.ChunkFall=1` brings down the tallest building within 90 m with vehicle bombs on its
 ground floor once the host has the static world, holds the view 70 m from it, takes a screenshot every 0.5 s for 12 s
 and logs the chunk statistics and, each step, the destruction events on loose chunks (not with `Telemetry.Enabled`,
@@ -287,6 +312,13 @@ and its `real_fov` while that runs), so the game camera's state stays with the p
 far from the player, places show their distant versions. It is not installed with the record/replay harness, which
 uses F10 too. The remaster has a free camera of its own (`s_freeCamera`, `overwriteFreeCamera` in `render_frame`,
 moved by `DebugAxisInput`), but nothing turns it on.
+
+It runs in OpenRFG64 too: `Rfg_camera`'s four fields are optional layouts there (`game/layout.inc`; a build without
+them keeps the fly camera off, as it logs), the input state is the same 0x444 bytes, and controls_poll's call of
+input_poll is found in the code, as the harness finds it. A game that builds rfgphys in can drive it
+(`fly_camera::available`, `flying`, `request`) and hold it while a menu of its own has the keyboard and the mouse
+(`set_hold`): OpenRFG64 VOM's debug menu (F1) flies it from its FREE CAMERA row when it is on, in place of VOM's
+own free camera.
 
 ## Play sessions and recordings
 

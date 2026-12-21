@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(rfgphys VERSION 0.5.0 LANGUAGES C CXX)
+project(rfgphys VERSION 0.6.0 LANGUAGES C CXX)
 
 # OpenRFG64: an x64 build for OpenRFG64 (a 64-bit OpenRFG). The upstream plugin is 32-bit only.
 if(CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -22,6 +22,7 @@ target_include_directories(minhook PUBLIC third_party/minhook/include)
 
 add_library(rfgphys SHARED
     src/rfgphys/main.cpp
+    src/rfgphys/core/startup.cpp
     src/rfgphys/core/log.cpp
     src/rfgphys/core/config.cpp
     src/rfgphys/core/build_check.cpp
@@ -88,3 +89,14 @@ set(RC_FILENAME "rfgphys.asi")
 set(RC_FILE_TYPE "VFT_DLL")
 configure_file(src/shared/version.rc.in "${CMAKE_CURRENT_BINARY_DIR}/rfgphys_version.rc" @ONLY)
 target_sources(rfgphys PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/rfgphys_version.rc")
+
+# OpenRFG64 (x64): rfgphys.names for one OpenRFG.exe (tools/names_table), so that the plugin needs neither its PDB nor
+# DbgHelp at start-up. A game that builds rfgphys in runs it after each link (OpenRFG64 VOM); for the ASI, whatever puts
+# the plugin beside an OpenRFG64 build runs it once per build of the game:
+#   rfgphys_names <OpenRFG.exe> <the plugin's folder>\rfgphys.names
+if(RFGPHYS_X64)
+    add_executable(rfgphys_names tools/names_table/main.cpp src/rfgphys/game/layout.cpp src/shared/openrfg64_column.cpp)
+    set_target_properties(rfgphys_names PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    target_include_directories(rfgphys_names PRIVATE src/rfgphys src/shared)
+    target_compile_definitions(rfgphys_names PRIVATE WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+endif()
